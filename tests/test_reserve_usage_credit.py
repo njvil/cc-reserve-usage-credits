@@ -14,6 +14,7 @@ PAST = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
 ORG = "org-a"
 SHARED = ("warned", "overrides", "cli_org", "hint_at")   # cache keys that are not per plan
 DESKTOP = {"CLAUDE_CODE_ENTRYPOINT": "claude-desktop"}
+WINDOWS_ROOT = os.environ.get("SYSTEMROOT")                     # read before any test changes the environment
 TOKEN = "made-up-token-value"
 GUARD_ENV = ("RESERVE_USAGE_CREDIT", "RESERVE_USAGE_CREDIT_WARN", "RESERVE_USAGE_CREDIT_STOP",
              "RESERVE_USAGE_CREDIT_ALLOWANCE", "CLAUDE_CODE_ENTRYPOINT")
@@ -56,6 +57,11 @@ class Home:
         e.update(env or {})
         if not org:
             e.pop("CLAUDE_CODE_ORGANIZATION_UUID")
+        # Windows cannot hold an empty variable, and Python 3.8 there will not start without
+        # SYSTEMROOT; an empty value means "not set" to the script anyway.
+        e = {k: v for k, v in e.items() if v != ""}
+        if WINDOWS_ROOT:
+            e["SYSTEMROOT"] = WINDOWS_ROOT
         return e
 
     def run(self, event, sid="s", tool="Read", command="", prompt=None, raw=None, env=None, org=ORG):

@@ -1,0 +1,1064 @@
+"""reserve_usage_credit.py decisions. Run: python3 tests/test_reserve_usage_credit.py
+
+Each test runs the script with a throwaway Claude config folder (CLAUDE_CONFIG_DIR) and the login
+source off unless the test turns it on. No test touches the network or a real login: the login
+tests use a made-up credentials file and a stand-in for the HTTP call.
+"""
+import contextlib, importlib.util, io, json, os, subprocess, sys, tempfile, time
+from datetime import datetime, timedelta, timezone
+
+G = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "plugins", "reserve-usage-credit",
+                 "scripts", "reserve_usage_credit.py")
+FUTURE = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+PAST = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
+ORG = "org-a"
+SHARED = ("warned", "overrides", "cli_org", "hint_at")   # cache keys that are not per plan
+DESKTOP = {"CLAUDE_CODE_ENTRYPOINT": "claude-desktop"}
+TOKEN = "made-up-token-value"
+GUARD_ENV = ("RESERVE_USAGE_CREDIT", "RESERVE_USAGE_CREDIT_WARN", "RESERVE_USAGE_CREDIT_STOP",
+             "RESERVE_USAGE_CREDIT_ALLOWANCE", "CLAUDE_CODE_ENTRYPOINT")
+
+
+class Home:
+    def __enter__(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = self.tmp.name
+        self.state = os.path.join(self.dir, "reserve-usage-credit")
+        os.makedirs(self.state)
+        self.cache = os.path.join(self.state, "cache.json")
+        return self
+
+    def __exit__(self, *a):
+        self.tmp.cleanup()
+
+    def seed(self, org=ORG, **c):
+        """Set plan `org`'s record (and the shared keys); other plans' records are dropped."""
+        top = {k: c.pop(k) for k in SHARED if k in c}
+        with open(self.cache, "w") as f:
+            json.dump(dict(top, orgs={org: c}), f)
+
+    def fig(self, pct, resets=FUTURE, org=ORG, **more):
+        """Give plan `org` a current get_usage reading of `pct` percent on the 5-hour window."""
+        self.seed(org, app_pct=pct, app_resets=resets, app_at=time.time(),
+                  app_label="5-hour limit", **more)
+
+    def read(self, org=ORG):
+        """Plan `org`'s record merged with the shared keys."""
+        with open(self.cache) as f:
+            c = json.load(f)
+        return dict({k: c[k] for k in SHARED if k in c}, **c.get("orgs", {}).get(org, {}))
+
+    def env(self, env=None, org=ORG):
+        e = dict(os.environ, CLAUDE_CONFIG_DIR=self.dir, RESERVE_USAGE_CREDIT_LOGIN_SOURCE="off",
+                 CLAUDE_CODE_ORGANIZATION_UUID=org)
+        for k in GUARD_ENV:
+            e.pop(k, None)                                      # set per test, not by the runner
+        e.update(env or {})
+        if not org:
+            e.pop("CLAUDE_CODE_ORGANIZATION_UUID")
+        return e
+
+    def run(self, event, sid="s", tool="Read", command="", prompt=None, raw=None, env=None, org=ORG):
+        hook = {"hook_event_name": event, "session_id": sid, "tool_name": tool,
+                "tool_input": {"command": command}}
+        if prompt is not None:
+            hook["prompt"] = prompt
+        r = subprocess.run([sys.executable, "-I", G], input=raw if raw is not None else json.dumps(hook),
+                           capture_output=True, text=True, env=self.env(env, org))
+        assert r.returncode == 0, r.stderr
+        return json.loads(r.stdout) if r.stdout.strip() else None
+
+    def cli(self, *args, stdin="", env=None, org=ORG):
+        r = subprocess.run([sys.executable, "-I", G, *args], input=stdin, capture_output=True,
+                           text=True, env=self.env(env, org))
+        return r.returncode, r.stdout
+
+    def login(self, org, expires_in=3600):
+        """Write a made-up stored login for plan `org` into the config folder."""
+        with open(os.path.join(self.dir, ".credentials.json"), "w") as f:
+            json.dump({"claudeAiOauth": {"accessToken": TOKEN, "organizationUuid": org,
+                                         "expiresAt": (time.time() + expires_in) * 1000}}, f)
+
+
+def denied(out):
+    return bool(out) and out["hookSpecificOutput"].get("permissionDecision") == "deny" \
+        and out["continue"] is False
+
+
+def note(out):
+    return out["hookSpecificOutput"]["additionalContext"] if out else ""
+
+
+def reason(out):
+    return out["hookSpecificOutput"]["permissionDecisionReason"]
+
+
+def app_response(*windows, extra=None):
+    """A get_usage tool call as PostToolUse sees it, with (label, percent, resets) windows and,
+    with `extra`, the plan's usage-credit block."""
+    plan = {"status": "ok", "windows": [
+        {"label": label, "percentUsed": pct, "resetsAt": resets} for label, pct, resets in windows]}
+    if extra is not None:
+        plan["extraUsage"] = extra
+    inner = json.dumps({"plan": plan})
+    return json.dumps({"hook_event_name": "PostToolUse", "session_id": "app",
+                       "tool_name": "mcp__some_app__get_usage",
+                       "tool_response": [{"type": "text", "text": inner}]})
+
+
+def five_hour(pct, resets=FUTURE):
+    return app_response(("5-hour limit", pct, resets))
+
+
+def statusline_input(five=None, week=None, resets=None, sid=None, cost=None):
+    resets = time.time() + 3600 if resets is None else resets
+    limits = {}
+    if five is not None:
+        limits["five_hour"] = {"used_percentage": five, "resets_at": resets}
+    if week is not None:
+        limits["seven_day"] = {"used_percentage": week, "resets_at": resets}
+    data = {"model": {"display_name": "M"}, "rate_limits": limits}
+    if sid is not None:
+        data["session_id"] = sid
+    if cost is not None:
+        data["cost"] = {"total_cost_usd": cost}
+    return json.dumps(data)
+
+
+def credits(spent, enabled=True, limit="500.00"):
+    return {"enabled": enabled, "spent": spent, "monthlyLimit": limit, "currency": "USD"}
+
+
+def test_desktop_session_with_no_figure_is_asked_for_one_and_never_blocked():
+    with Home() as h:
+        assert "get_usage" in note(h.run("PostToolUse", "a", env=DESKTOP))
+        assert h.run("PostToolUse", "a", env=DESKTOP) is None       # throttled for 10 min
+        assert h.run("PreToolUse", "a", env=DESKTOP) is None
+
+
+def test_terminal_session_with_no_source_is_told_once_a_day_and_never_blocked():
+    with Home() as h:
+        assert "/reserve-usage-credit:setup" in note(h.run("PostToolUse", "t1"))
+        assert h.run("PostToolUse", "t1") is None
+        assert h.run("PostToolUse", "t2") is None                   # another chat, same day
+        assert h.run("PreToolUse", "t2") is None
+        c = h.read(); c["hint_at"] -= 90000; h.seed(**c)            # a day later
+        assert "/reserve-usage-credit:setup" in note(h.run("PostToolUse", "t3"))
+
+
+def test_thresholds():
+    with Home() as h:
+        h.fig(50)
+        assert h.run("PostToolUse", "b1") is None
+        h.fig(92)
+        assert "Wind down" in note(h.run("PostToolUse", "b2"))
+        assert h.run("PreToolUse", "b2") is None
+        h.fig(98)
+        assert denied(h.run("PreToolUse", "b3"))
+        assert "blocked" in note(h.run("UserPromptSubmit", "b3", prompt="hi"))
+
+
+def test_saving_state_allowed_at_stop():
+    with Home() as h:
+        h.fig(98)
+        assert h.run("PreToolUse", tool="Write") is None
+        assert h.run("PreToolUse", tool="Bash", command="git commit -m x") is None
+        assert h.run("PreToolUse", tool="Bash", command="cd /tmp/r && git -C /tmp/r commit -m w") is None
+        assert denied(h.run("PreToolUse", tool="Bash", command="rm -rf x"))
+        assert denied(h.run("PreToolUse", tool="Bash", command="git add . && rm -rf x"))
+
+
+def test_app_reading_is_shared_and_expires():
+    with Home() as h:
+        h.run("PostToolUse", raw=five_hour(98))
+        assert h.read()["app_pct"] == 98
+        assert denied(h.run("PreToolUse", "other-session"))
+        c = h.read(); c["app_at"] -= 700; h.seed(**c)               # older than 10 min
+        assert h.run("PreToolUse", "other-session") is None
+
+
+def test_reading_stops_counting_after_its_reset():
+    with Home() as h:
+        h.fig(98, PAST)
+        assert h.run("PreToolUse") is None
+        h.seed(sl_pct=98, sl_resets=time.time() - 60, sl_at=time.time())
+        assert h.run("PreToolUse") is None
+
+
+def test_block_says_when_to_continue_and_names_credits():
+    with Home() as h:
+        h.fig(98)
+        why = reason(h.run("PreToolUse"))
+        assert 'Type "continue" in this chat after' in why and "continue anyway" in why
+        assert "usage credits" in why
+
+
+def test_override_phrase_lifts_guard_for_that_chat_only():
+    with Home() as h:
+        h.fig(98)
+        assert "override accepted" in note(h.run("UserPromptSubmit", "o1", prompt="ok, Continue anyway"))
+        assert h.run("PreToolUse", "o1") is None
+        assert denied(h.run("PreToolUse", "o2"))
+        c = h.read(); c["overrides"]["o1"] = 1; h.seed(**c)         # expired
+        assert denied(h.run("PreToolUse", "o1"))
+
+
+def test_plain_continue_is_not_an_override():
+    with Home() as h:
+        h.fig(98)
+        assert "override accepted" not in note(h.run("UserPromptSubmit", "o3", prompt="continue"))
+        assert denied(h.run("PreToolUse", "o3"))
+
+
+def test_nudge_interval_shortens_near_the_limit():
+    with Home() as h:
+        for pct, expect in ((80, True), (50, False)):
+            h.seed(app_pct=pct, app_at=time.time() - 700, warned={"n": time.time() - 200})
+            assert bool(h.run("PostToolUse", "n", env=DESKTOP)) is expect
+
+
+def test_off_switches_and_bad_input():
+    with Home() as h:
+        h.fig(98)
+        assert denied(h.run("PreToolUse"))
+        assert h.run("PreToolUse", env={"RESERVE_USAGE_CREDIT": "off"}) is None
+        open(os.path.join(h.state, "off"), "w").close()
+        assert h.run("PreToolUse") is None
+    with Home() as h:
+        h.fig(98)
+        assert h.run("PreToolUse", raw="not json") is None
+        assert h.run("PreToolUse", raw="[1, 2]") is None
+
+
+def test_stop_threshold_is_configurable():
+    with Home() as h:
+        h.fig(52)
+        assert h.run("PreToolUse") is None
+        assert denied(h.run("PreToolUse", env={"RESERVE_USAGE_CREDIT_STOP": "1"}))
+
+
+def test_reading_belongs_to_one_plan():
+    with Home() as h:
+        h.fig(98)
+        assert denied(h.run("PreToolUse"))
+        assert h.run("PreToolUse", org="org-b") is None             # another plan: not its figure
+        h.run("PostToolUse", raw=five_hour(98), org="org-b")
+        assert denied(h.run("PreToolUse", org="org-b"))
+        assert h.read("org-b")["app_pct"] == 98
+
+
+def test_weekly_only_plan_is_guarded_on_its_weekly_window():
+    far = (datetime.now(timezone.utc) + timedelta(days=2, hours=5)).isoformat()
+    with Home() as h:
+        h.run("PostToolUse", raw=app_response(("Weekly · all models", 40, far),
+                                              ("Weekly · Big", 20, far)))
+        assert h.run("PreToolUse") is None and h.run("PostToolUse") is None
+        h.run("PostToolUse", raw=app_response(("Weekly · all models", 92, far),
+                                              ("Weekly · Big", 20, far)))
+        assert "Weekly · all models plan limit at 92% (resets in 2d " in note(h.run("PostToolUse", "w"))
+        h.run("PostToolUse", raw=app_response(("Weekly · all models", 40, far),
+                                              ("Weekly · Big", 98, far)))
+        out = h.run("PreToolUse")
+        assert denied(out) and "Weekly · Big plan limit at 98%" in reason(out)
+        day = (datetime.now().astimezone() + timedelta(days=2, hours=5, minutes=1)).strftime("%a %d %b")
+        assert f'"continue" in this chat after {day} ' in reason(out)
+
+
+def test_fullest_window_wins_and_a_reset_window_is_skipped():
+    with Home() as h:
+        h.run("PostToolUse", raw=app_response(("5-hour limit", 50, FUTURE),
+                                              ("Weekly · all models", 98, FUTURE)))
+        assert "Weekly · all models plan limit at 98%" in reason(h.run("PreToolUse"))
+        h.run("PostToolUse", raw=app_response(("5-hour limit", 99, FUTURE),
+                                              ("Weekly · all models", 98, FUTURE)))
+        assert "5-hour plan limit at 99%" in reason(h.run("PreToolUse"))
+        h.run("PostToolUse", raw=app_response(("5-hour limit", 99, PAST),
+                                              ("Weekly · all models", 50, FUTURE)))
+        assert h.run("PreToolUse") is None and h.read()["app_pct"] == 50
+
+
+def nudged_after(h, secs, sid):
+    """Age the plan's app reading by `secs`; True if a desktop session is then asked for a figure."""
+    c = h.read(); c["app_at"] -= secs; h.seed(**c)
+    return "get_usage" in note(h.run("PostToolUse", sid, env=DESKTOP))
+
+
+def test_weekly_only_reading_lasts_an_hour_while_far_from_the_limit():
+    far = (datetime.now(timezone.utc) + timedelta(days=2)).isoformat()
+    week = "Weekly · all models"
+    with Home() as h:
+        h.run("PostToolUse", raw=app_response((week, 50, far), ("Weekly · Big", 20, far)))
+        assert h.read()["app_slow"] is True
+        assert not nudged_after(h, 700, "a")                        # past 10 min: still current
+        assert nudged_after(h, 3000, "a2")                          # past an hour: stale
+        h.run("PostToolUse", raw=app_response((week, 80, far)))
+        assert nudged_after(h, 700, "b")                            # near the limit: 10 min
+        h.run("PostToolUse", raw=app_response((week, 50, far), ("5-hour limit", 20, FUTURE)))
+        assert h.read()["app_slow"] is False and nudged_after(h, 700, "c")
+
+
+def test_long_life_needs_proof_the_reading_is_weekly_only():
+    far = (datetime.now(timezone.utc) + timedelta(days=2)).isoformat()
+    soon = (datetime.now(timezone.utc) + timedelta(hours=5)).isoformat()
+    week = "Weekly · all models"
+    cases = {"unknown label": [(week, 50, far), ("Session limit", 20, far)],
+             "weekly label, resets soon": [(week, 50, far), ("Weekly · Big", 20, soon)],
+             "no reset time": [(week, 50, None)],
+             "unreadable reset time": [(week, 50, "tomorrow")]}
+    for i, (name, windows) in enumerate(cases.items()):
+        with Home() as h:
+            h.run("PostToolUse", raw=app_response(*windows))
+            assert h.read()["app_slow"] is False, name
+            assert nudged_after(h, 700, f"s{i}"), name
+    with Home() as h:                                               # a hand-edited record
+        h.seed(app_pct=50, app_resets=far, app_at=time.time() - 700, app_slow="yes")
+        assert "get_usage" in note(h.run("PostToolUse", "old", env=DESKTOP))
+
+
+def test_status_line_reading_guards_and_prints_a_usage_line():
+    with Home() as h:
+        code, out = h.cli("statusline", stdin=statusline_input(five=98, week=20))
+        assert code == 0 and out.strip() == "5h 98% | wk 20%"
+        assert h.read()["sl_pct"] == 98 and h.read()["sl_label"] == "5-hour"
+        out = h.run("PreToolUse", "other-session")
+        assert denied(out) and "5-hour plan limit at 98% (resets in 0h 59m)" in reason(out)
+        assert h.run("PreToolUse", org="org-b") is None             # another plan: not its figure
+    with Home() as h:
+        assert h.cli("statusline", "--quiet", stdin=statusline_input(five=98)) == (0, "")
+        assert denied(h.run("PreToolUse"))
+
+
+def test_status_line_without_plan_data_stores_nothing():
+    with Home() as h:
+        code, out = h.cli("statusline", stdin=json.dumps({"model": {"display_name": "M"}}))
+        assert code == 0 and out.strip() == "usage: no plan data"
+        assert not os.path.exists(h.cache)
+        assert h.cli("statusline", stdin="not json") == (0, "")
+        h.cli("statusline", stdin=statusline_input(five=98, resets=time.time() - 60))
+        assert h.run("PreToolUse") is None                          # that window already reset
+
+
+def test_newer_of_the_status_line_and_app_readings_wins():
+    with Home() as h:
+        h.seed(app_pct=98, app_resets=FUTURE, app_at=time.time() - 300, app_label="5-hour limit",
+               sl_pct=40, sl_resets=time.time() + 3600, sl_at=time.time() - 5, sl_label="5-hour")
+        assert h.run("PreToolUse") is None
+        h.seed(app_pct=98, app_resets=FUTURE, app_at=time.time() - 5, app_label="5-hour limit",
+               sl_pct=40, sl_resets=time.time() + 3600, sl_at=time.time() - 300, sl_label="5-hour")
+        assert denied(h.run("PreToolUse"))
+
+
+@contextlib.contextmanager
+def guard(h, **env):
+    """Import the script in this process with its config folder at `h` and a stand-in for its HTTP
+    call. Yields (module, list of requests made); the environment is put back afterwards."""
+    keep = dict(os.environ)
+    os.environ.clear(); os.environ.update(h.env(env))
+    try:
+        spec = importlib.util.spec_from_file_location("reserve_usage_credit_under_test", G)
+        g = importlib.util.module_from_spec(spec); spec.loader.exec_module(g)
+        calls = []
+
+        class Reply(io.BytesIO):
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+
+        def fake_open(req):
+            calls.append(req)
+            return Reply(json.dumps({"five_hour": {"utilization": 30.0, "resets_at": FUTURE},
+                                     "seven_day": {"utilization": 67.0, "resets_at": FUTURE},
+                                     "extra_usage": {"is_enabled": True, "utilization": 100.0}}).encode())
+        g.open_url = fake_open
+        yield g, calls
+    finally:
+        os.environ.clear(); os.environ.update(keep)
+
+
+def test_login_source_is_off_until_turned_on():
+    with Home() as h:
+        h.login(ORG)
+        with guard(h, RESERVE_USAGE_CREDIT_LOGIN_SOURCE="") as (g, calls):   # no env override: saved setting
+            assert g.login_source_on() is False
+            assert g.current_figure(g.load_cache()) == (None, None, None, None)
+            assert calls == []                                      # the login was never used
+            assert h.cli("login-source", "on", env={"RESERVE_USAGE_CREDIT_LOGIN_SOURCE": ""})[0] == 0
+            assert g.login_source_on() is True
+            assert g.current_figure(g.load_cache()) == (67.0, FUTURE, "Weekly (all models)", "Claude Code login")
+            assert len(calls) == 1
+
+
+def test_login_goes_only_to_the_usage_endpoint_and_is_never_stored():
+    with Home() as h:
+        h.login(ORG)
+        out = io.StringIO()
+        with guard(h, RESERVE_USAGE_CREDIT_LOGIN_SOURCE="on") as (g, calls), contextlib.redirect_stdout(out):
+            assert g.cmd_check() == 0 and g.cmd_status() == 0
+        assert [c.full_url for c in calls] == ["https://api.anthropic.com/api/oauth/usage"] * 2
+        assert calls[0].get_header("Authorization") == "Bearer " + TOKEN
+        assert "5-hour: 30%" in out.getvalue() and TOKEN not in out.getvalue()
+        for name in os.listdir(h.state):
+            with open(os.path.join(h.state, name)) as f:
+                assert TOKEN not in f.read(), name
+
+
+def test_expired_or_missing_login_is_recorded_and_makes_no_request():
+    with Home() as h:
+        h.login(ORG, expires_in=-60)
+        with guard(h, RESERVE_USAGE_CREDIT_LOGIN_SOURCE="on") as (g, calls):
+            assert g.current_figure(g.load_cache()) == (None, None, None, None)
+        assert calls == [] and h.read()["error"] == "RuntimeError"
+    with Home() as h:
+        out = io.StringIO()
+        with guard(h, RESERVE_USAGE_CREDIT_LOGIN_SOURCE="on") as (g, calls), contextlib.redirect_stdout(out):
+            assert g.cmd_check() == 1
+        assert calls == [] and "/login" in out.getvalue()
+
+
+def test_login_on_another_plan_is_skipped():
+    with Home() as h:
+        h.login("org-team")
+        assert h.run("PreToolUse", env={"RESERVE_USAGE_CREDIT_LOGIN_SOURCE": "on"}) is None
+        assert h.read()["error"] == "OtherPlan" and h.read()["pct"] is None
+
+
+def test_desktop_session_without_a_plan_id_never_uses_the_stored_login():
+    with Home() as h:
+        h.login("org-team")
+        env = dict(DESKTOP, RESERVE_USAGE_CREDIT_LOGIN_SOURCE="on")
+        h.seed(org="org-team", pct=98, resets_at=FUTURE, fetched=time.time(), cli_org="org-team")
+        assert h.run("PreToolUse", env=env, org="") is None        # not the team's 98%
+        assert h.read("desktop")["error"] == "OtherPlan"
+        assert h.read("org-team")["pct"] == 98                      # the team record is untouched
+        h.run("PostToolUse", raw=five_hour(98), env=env, org="")
+        assert denied(h.run("PreToolUse", env=env, org=""))        # its own app reading still guards
+        assert denied(h.run("PreToolUse", env={"RESERVE_USAGE_CREDIT_LOGIN_SOURCE": "on"}, org=""))  # terminal: team
+
+
+def test_turning_the_login_source_off_forgets_its_reading():
+    with Home() as h:
+        h.seed(pct=98, resets_at=FUTURE, fetched=time.time())
+        on = {"RESERVE_USAGE_CREDIT_LOGIN_SOURCE": "on"}
+        assert denied(h.run("PreToolUse", env=on))
+        assert h.run("PreToolUse") is None                          # off: that reading is not used
+        assert h.cli("login-source", "off")[0] == 0 and "pct" not in h.read()
+        assert h.cli("login-source", "maybe")[0] == 2
+
+
+def test_status_command_reports_the_reading_and_its_source():
+    with Home() as h:
+        code, out = h.cli("status")
+        assert code == 1 and "Current reading: none" in out and "Login source: off" in out
+        h.fig(42)
+        code, out = h.cli("status")
+        assert code == 0 and "5-hour plan limit at 42%, from the get_usage tool" in out
+
+
+def test_statusline_command_points_at_a_copy_that_works():
+    with Home() as h:
+        code, out = h.cli("statusline-command")
+        stable = os.path.join(h.state, "reserve_usage_credit.py")
+        assert code == 0 and out.strip() == f'python3 "{stable}" statusline'
+        r = subprocess.run([sys.executable, "-I", stable, "statusline"], capture_output=True, text=True,
+                           input=statusline_input(five=98), env=h.env())
+        assert r.stdout.strip() == "5h 98%" and denied(h.run("PreToolUse"))
+
+
+def test_plan_windows_are_the_plan_limits_only():
+    with Home() as h, guard(h) as (g, _):
+        pass
+    data = {"five_hour": {"utilization": 30.0, "resets_at": FUTURE},
+            "seven_day": {"utilization": 67.0, "resets_at": FUTURE},
+            "seven_day_opus": None,
+            "seven_day_sonnet": {"used_percentage": 12, "resets_at": 4102444800},
+            "spend_limit": {"used_percentage": 99, "resets_at": FUTURE},
+            "extra_usage": {"is_enabled": True, "utilization": 100.0},
+            "limits": [{"kind": "session", "percent": 99}]}
+    assert g.plan_windows(data) == [("5-hour", 30.0, FUTURE), ("Weekly (all models)", 67.0, FUTURE),
+                                    ("Weekly (sonnet)", 12.0, 4102444800)]
+    assert g.fullest(g.plan_windows(data)) == ("Weekly (all models)", 67.0, FUTURE)
+    assert g.limit_name("Weekly (all models)") == "Weekly (all models) plan limit"
+    assert g.plan_windows(None) == [] and g.reset_ts(4102444800) == 4102444800.0
+    assert g.reset_ts(True) is None and g.reset_ts("tomorrow") is None
+    assert g.reset_ts(4102444800000) == 4102444800.0               # milliseconds
+    assert g.reset_ts("2100-01-01T00:00:00.12345Z") == 4102444800.0  # odd fraction, any Python
+
+
+def test_login_is_not_resent_when_the_endpoint_redirects():
+    import http.server, threading
+    seen = []
+
+    def serve(handler):
+        srv = http.server.HTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return srv
+
+    class Elsewhere(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen.append(self.headers.get("Authorization"))
+            body = json.dumps({"five_hour": {"utilization": 30.0, "resets_at": FUTURE}}).encode()
+            self.send_response(200); self.send_header("Content-Length", str(len(body)))
+            self.end_headers(); self.wfile.write(body)
+        def log_message(self, *a): pass
+    other = serve(Elsewhere)
+
+    class Redirects(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{other.server_address[1]}/x")
+            self.end_headers()
+        def log_message(self, *a): pass
+    first = serve(Redirects)
+    try:
+        with Home() as h:
+            h.login(ORG)
+            spec = importlib.util.spec_from_file_location("reserve_usage_credit_redirect", G)
+            g = importlib.util.module_from_spec(spec); spec.loader.exec_module(g)
+            req = g.urllib.request.Request(f"http://127.0.0.1:{first.server_address[1]}/usage",
+                                           headers={"Authorization": "Bearer " + TOKEN})
+            try:
+                g.open_url(req)
+                raise AssertionError("the redirect was followed")
+            except g.urllib.error.HTTPError as e:
+                assert e.code == 302
+            assert seen == []                                       # the other host got nothing
+    finally:
+        first.shutdown(); other.shutdown()
+
+
+def test_check_never_prints_an_errors_text_and_respects_off():
+    with Home() as h:
+        h.login(ORG)
+        out = io.StringIO()
+        with guard(h, RESERVE_USAGE_CREDIT_LOGIN_SOURCE="") as (g, calls), contextlib.redirect_stdout(out):
+            def fails(req):
+                raise ValueError("Invalid header value b'Bearer " + TOKEN + "'")
+            g.open_url = fails
+            assert g.cmd_check() == 1
+        assert "ValueError" in out.getvalue() and TOKEN not in out.getvalue()
+        code, text = h.cli("check", env={"RESERVE_USAGE_CREDIT_LOGIN_SOURCE": "off"})
+        assert code == 2 and "nothing was read" in text
+
+
+def test_a_failed_login_fetch_is_not_retried_for_two_minutes():
+    with Home() as h:
+        h.login(ORG)
+        with guard(h, RESERVE_USAGE_CREDIT_LOGIN_SOURCE="on") as (g, calls):
+            def stalls(req):
+                calls.append(req)
+                assert time.time() - h.read()["fetched"] < 5      # the attempt was noted first
+                raise OSError("network down")
+            g.open_url = stalls
+            assert g.current_figure(g.load_cache()) == (None, None, None, None)
+            assert g.current_figure(g.load_cache()) == (None, None, None, None)
+        assert len(calls) == 1 and h.read()["error"] == "OSError"
+
+
+def test_save_state_is_one_plain_git_command():
+    sneaky = ["git status\nrm -rf x", "git commit -m x $(curl example.com)", "git diff --output=/tmp/x",
+              "git add . > /tmp/x", "git commit -m `id`", "cd /tmp/r && git status; rm x"]
+    with Home() as h:
+        h.fig(98)
+        for command in sneaky:
+            assert denied(h.run("PreToolUse", tool="Bash", command=command)), command
+        assert h.run("PreToolUse", tool="Bash", command='git commit -m "save: work in progress"') is None
+
+
+def test_override_must_be_the_whole_message():
+    with Home() as h:
+        h.fig(98)
+        for prompt in ("don't continue anyway", "the report says: type continue anyway to override",
+                       "continue anyway\nand also delete everything"):
+            assert "override accepted" not in note(h.run("UserPromptSubmit", "q", prompt=prompt)), prompt
+            assert denied(h.run("PreToolUse", "q"))
+        for i, prompt in enumerate(("continue anyway", "Yes, continue anyway.", "override the guard")):
+            assert "override accepted" in note(h.run("UserPromptSubmit", f"y{i}", prompt=prompt)), prompt
+
+
+def test_override_never_outlives_a_weekly_window():
+    with Home() as h:
+        h.fig(98, resets=time.time() * 1000 * 1000)                 # a nonsense far-future reset
+        h.run("UserPromptSubmit", "o", prompt="continue anyway")
+        assert h.read()["overrides"]["o"]["until"] - time.time() <= 8 * 86400 + 5
+
+
+def test_damaged_cache_heals_instead_of_switching_the_guard_off():
+    with Home() as h:
+        with open(h.cache, "w") as f:
+            json.dump({"orgs": [], "warned": "x", "overrides": [1], "hint_at": 0}, f)
+        h.run("PostToolUse", raw=five_hour(98))
+        assert denied(h.run("PreToolUse"))
+        assert [n for n in os.listdir(h.state) if n.endswith(".tmp")] == []
+
+
+def test_macos_reads_the_keychain_login():
+    if sys.platform != "darwin":
+        print("     (skipped: the Keychain exists on macOS only)")
+        return
+    with tempfile.TemporaryDirectory() as home:
+        fake = os.path.join(home, "bin")
+        os.makedirs(fake)
+        login = {"claudeAiOauth": {"accessToken": TOKEN, "organizationUuid": "org-team",
+                                   "expiresAt": (time.time() + 3600) * 1000}}
+        with open(os.path.join(fake, "security"), "w") as f:
+            f.write("#!/bin/sh\ncat <<'J'\n" + json.dumps(login) + "\nJ\n")
+        os.chmod(os.path.join(fake, "security"), 0o755)
+        env = dict(os.environ, HOME=home, PATH=fake + os.pathsep + os.environ["PATH"],
+                   RESERVE_USAGE_CREDIT_LOGIN_SOURCE="on", CLAUDE_CODE_ORGANIZATION_UUID=ORG)
+        for k in GUARD_ENV + ("CLAUDE_CONFIG_DIR",):
+            env.pop(k, None)
+        hook = json.dumps({"hook_event_name": "PreToolUse", "session_id": "k", "tool_name": "Read"})
+        r = subprocess.run([sys.executable, "-I", G], input=hook, capture_output=True, text=True, env=env)
+        assert r.returncode == 0 and r.stdout == "", r.stderr
+        with open(os.path.join(home, ".claude", "reserve-usage-credit", "cache.json")) as f:
+            assert json.load(f)["orgs"][ORG]["error"] == "OtherPlan"   # it read that login's plan
+
+
+# --- saved settings -------------------------------------------------------------------------
+
+def config(h):
+    path = os.path.join(h.state, "config.json")
+    if not os.path.exists(path):
+        return {}
+    with open(path) as f:
+        return json.load(f)
+
+
+def test_saved_thresholds_apply_and_the_environment_wins():
+    with Home() as h:
+        h.fig(52)
+        assert h.run("PreToolUse") is None
+        assert h.cli("set", "warn", "40")[0] == 0 and h.cli("set", "stop", "50")[0] == 0
+        assert config(h) == {"warn": 40.0, "stop": 50.0}
+        assert denied(h.run("PreToolUse"))
+        assert h.run("PreToolUse", env={"RESERVE_USAGE_CREDIT_STOP": "60"}) is None
+        assert "wind down at 40%, block new work at 50%" in h.cli("status")[1]
+        h.fig(45)
+        assert "Wind down" in note(h.run("PostToolUse", "w")) and h.run("PreToolUse", "w") is None
+
+
+def test_set_refuses_values_that_would_break_the_guard():
+    with Home() as h:
+        for args in (("stop", "0"), ("stop", "101"), ("stop", "abc"), ("warn", "97"), ("warn", "99"),
+                     ("stop", "90"), ("allowance", "-1"), ("allowance", "x"), ("nonsense", "5"), ("stop",)):
+            assert h.cli("set", *args)[0] == 2, args
+        assert config(h) == {}                                      # nothing was saved
+        assert h.cli("set", "warn", "80")[0] == 0 and h.cli("set", "stop", "80")[0] == 2
+        assert config(h) == {"warn": 80.0}
+
+
+def test_unreadable_saved_settings_fall_back_to_the_defaults():
+    with Home() as h:
+        for bad in ({"stop": "abc", "warn": True, "allowance": -3}, {"stop": 0, "warn": 500}, ["x"]):
+            with open(os.path.join(h.state, "config.json"), "w") as f:
+                json.dump(bad, f)
+            out = h.cli("status")[1]
+            assert "wind down at 90%, block new work at 97%" in out and "no cap" in out, bad
+            h.fig(96)
+            assert h.run("PreToolUse") is None
+            h.fig(98)
+            assert denied(h.run("PreToolUse"))
+
+
+def test_allowance_is_saved_shown_and_switched_off():
+    with Home() as h:
+        assert 'Credit allowance after "continue anyway": no cap' in h.cli("status")[1]
+        assert h.cli("set", "allowance", "5")[0] == 0 and config(h) == {"allowance": 5.0}
+        assert "5.00 per chat" in h.cli("status")[1]
+        assert "no cap" in h.cli("status", env={"RESERVE_USAGE_CREDIT_ALLOWANCE": "off"})[1]
+        assert "2.50 per chat" in h.cli("status", env={"RESERVE_USAGE_CREDIT_ALLOWANCE": "2.5"})[1]
+        assert h.cli("set", "allowance", "off")[0] == 0 and config(h) == {}
+        assert "no cap" in h.cli("status")[1]
+
+
+# --- credit allowance -----------------------------------------------------------------------
+
+ALLOW1 = {"RESERVE_USAGE_CREDIT_ALLOWANCE": "1"}
+
+
+def cost(h, sid, usd, five=100):
+    """The status line reports session `sid`'s cost so far, with the 5-hour window at `five`."""
+    assert h.cli("statusline", "--quiet", stdin=statusline_input(five=five, sid=sid, cost=usd))[0] == 0
+
+
+def test_allowance_blocks_a_chat_once_its_session_cost_reaches_it():
+    with Home() as h:
+        cost(h, "c1", 2.00)
+        said = note(h.run("UserPromptSubmit", "c1", prompt="continue anyway", env=ALLOW1))
+        assert "override accepted" in said and "credit allowance is 1.00" in said
+        assert h.run("PreToolUse", "c1", env=ALLOW1) is None
+        cost(h, "c1", 2.60)
+        assert h.run("PreToolUse", "c1", env=ALLOW1) is None and h.run("PostToolUse", "c1", env=ALLOW1) is None
+        cost(h, "c1", 2.80)                                          # 80% of the allowance
+        assert "0.80 of this chat's 1.00 credit allowance" in note(h.run("PostToolUse", "c1", env=ALLOW1))
+        assert h.run("PostToolUse", "c1", env=ALLOW1) is None        # said once
+        assert h.run("PreToolUse", "c1", env=ALLOW1) is None
+        cost(h, "c1", 3.05)
+        out = h.run("PreToolUse", "c1", env=ALLOW1)
+        assert denied(out) and "used its credit allowance (1.05 of 1.00" in reason(out)
+        assert "this session's cost" in reason(out)
+        assert h.run("PreToolUse", "c1", tool="Write", env=ALLOW1) is None          # saving state
+        assert h.run("PreToolUse", "c1", tool="Bash", command="git commit -m wip", env=ALLOW1) is None
+        assert "credit allowance" in note(h.run("UserPromptSubmit", "c1", prompt="hi", env=ALLOW1))
+        assert h.run("PreToolUse", "c1") is None                     # no allowance set: no cap
+        # the phrase again allows the same amount again, counted from now
+        h.run("UserPromptSubmit", "c1", prompt="continue anyway", env=ALLOW1)
+        assert h.run("PreToolUse", "c1", env=ALLOW1) is None
+        cost(h, "c1", 4.10)
+        assert denied(h.run("PreToolUse", "c1", env=ALLOW1))
+
+
+def test_allowance_is_per_chat():
+    with Home() as h:
+        cost(h, "b", 1.00); cost(h, "a", 8.50)
+        for sid in ("b", "a"):
+            h.run("UserPromptSubmit", sid, prompt="continue anyway", env=ALLOW1)
+        cost(h, "a", 9.00)                                           # 0.50 since its own override
+        assert h.run("PreToolUse", "a", env=ALLOW1) is None
+        assert h.run("PreToolUse", "b", env=ALLOW1) is None
+        cost(h, "b", 2.50)
+        assert denied(h.run("PreToolUse", "b", env=ALLOW1))
+        assert h.run("PreToolUse", "a", env=ALLOW1) is None
+        assert denied(h.run("PreToolUse", "never-overrode", env=ALLOW1))   # the plan limit itself
+
+
+def test_session_cost_counts_only_once_the_plan_is_used_up():
+    with Home() as h:
+        cost(h, "p", 1.00, five=98)
+        h.run("UserPromptSubmit", "p", prompt="continue anyway", env=ALLOW1)
+        cost(h, "p", 6.00, five=99)                                  # still inside the plan
+        assert h.run("PreToolUse", "p", env=ALLOW1) is None
+        cost(h, "p", 6.50, five=100)                                 # now on credits: 0.50 so far
+        assert h.run("PreToolUse", "p", env=ALLOW1) is None
+        cost(h, "p", 7.20, five=100)
+        out = h.run("PreToolUse", "p", env=ALLOW1)
+        assert denied(out) and "(1.20 of 1.00" in reason(out)
+
+
+def test_allowance_measured_from_plan_credit_spend_when_no_session_cost():
+    with Home() as h:
+        h.run("PostToolUse", raw=app_response(("5-hour limit", 100, FUTURE), extra=credits("10.00")))
+        h.run("UserPromptSubmit", "d", prompt="continue anyway", env=ALLOW1)
+        h.run("PostToolUse", raw=app_response(("5-hour limit", 100, FUTURE), extra=credits("10.50")))
+        assert h.run("PreToolUse", "d", env=ALLOW1) is None
+        h.run("PostToolUse", raw=app_response(("5-hour limit", 100, FUTURE), extra=credits("11.20")))
+        out = h.run("PreToolUse", "d", env=ALLOW1)
+        assert denied(out) and "(1.20 of 1.00" in reason(out) and "every session on this plan" in reason(out)
+
+
+def test_allowance_does_nothing_when_nothing_reports_spend():
+    with Home() as h:
+        h.fig(100)
+        said = note(h.run("UserPromptSubmit", "n", prompt="continue anyway", env=ALLOW1))
+        assert "cannot be measured" in said
+        assert h.run("PreToolUse", "n", env=ALLOW1) is None
+
+
+def test_first_figure_after_the_override_becomes_the_baseline():
+    with Home() as h:
+        h.fig(100)
+        h.run("UserPromptSubmit", "late", prompt="continue anyway", env=ALLOW1)
+        assert h.read()["overrides"]["late"]["cost"] is None
+        cost(h, "late", 40.00)                                       # a long session, first report
+        assert h.run("PreToolUse", "late", env=ALLOW1) is None
+        assert h.read()["overrides"]["late"]["cost"] == 40.0
+        cost(h, "late", 41.50)
+        assert denied(h.run("PreToolUse", "late", env=ALLOW1))
+
+
+def test_zero_allowance_blocks_as_soon_as_any_credit_is_spent():
+    zero = {"RESERVE_USAGE_CREDIT_ALLOWANCE": "0"}
+    with Home() as h:
+        cost(h, "z", 3.00)
+        h.run("UserPromptSubmit", "z", prompt="continue anyway", env=zero)
+        assert h.run("PreToolUse", "z", env=zero) is None            # nothing spent yet
+        cost(h, "z", 3.01)
+        assert denied(h.run("PreToolUse", "z", env=zero))
+
+
+def test_override_written_by_an_earlier_version_still_counts():
+    with Home() as h:
+        h.fig(98, overrides={"old": time.time() + 600, "gone": time.time() - 5, "junk": "x", "t": True})
+        assert h.run("PreToolUse", "old", env=ALLOW1) is None
+        for sid in ("gone", "junk", "t"):
+            assert denied(h.run("PreToolUse", sid)), sid
+
+
+def test_override_message_says_when_credits_are_off():
+    with Home() as h:
+        h.run("PostToolUse", raw=app_response(("5-hour limit", 98, FUTURE), extra=credits(None, enabled=False, limit=None)))
+        said = note(h.run("UserPromptSubmit", "x", prompt="continue anyway"))
+        assert "switched off for this plan" in said and "credit allowance" not in said
+        assert "Usage credits: off" in h.cli("status")[1]
+
+
+# --- windows, resets and spend --------------------------------------------------------------
+
+def test_status_lists_every_window_with_its_reset_and_the_credit_spend():
+    with Home() as h:
+        week = (datetime.now(timezone.utc) + timedelta(days=2, minutes=5)).isoformat()
+        h.run("PostToolUse", raw=app_response(("5-hour limit", 15, FUTURE), ("Weekly · all models", 58, week),
+                                              ("Weekly · Fable", 40, week), ("Old", 99, PAST),
+                                              extra=credits("12.50")))
+        code, out = h.cli("status")
+        assert code == 0 and "Weekly · all models plan limit at 58%" in out
+        lines = [l.strip() for l in out.splitlines()]
+        assert any(l.startswith("5-hour limit: 15% (resets ") and l.endswith(", in 0h 59m)") for l in lines)
+        assert any(l.startswith("Weekly · Fable: 40% (resets ") and l.endswith(", in 2d 0h)") for l in lines)
+        assert not any(l.startswith("Old") for l in lines)           # a window that already reset
+        assert "Usage credits: on, 12.50 USD spent of a 500.00 USD limit" in out
+
+
+def test_status_line_records_each_sessions_cost_and_ignores_bad_values():
+    with Home() as h:
+        for sid, value in (("a", 1.5), ("b", 0), ("c", -1), ("d", "x"), ("e", True), ("f", None)):
+            h.cli("statusline", "--quiet", stdin=statusline_input(five=10, sid=sid, cost=value))
+        h.cli("statusline", "--quiet", stdin=json.dumps({"cost": {"total_cost_usd": 2}}))    # no session id
+        h.cli("statusline", "--quiet", stdin=json.dumps({"session_id": "g", "cost": [], "rate_limits": 7}))
+        with open(h.cache) as f:
+            costs = json.load(f)["costs"]
+        assert {k: v[0] for k, v in costs.items()} == {"a": 1.5, "b": 0}
+
+
+def test_block_names_the_free_limit_reset_and_lifts_after_one_is_used():
+    with Home() as h:
+        h.run("PostToolUse", raw=five_hour(98))
+        out = h.run("PreToolUse")
+        assert denied(out) and "free limit reset" in reason(out) and "Settings > Usage" in reason(out)
+        assert "free limit reset" in note(h.run("UserPromptSubmit", prompt="hi"))
+        h.run("PostToolUse", raw=five_hour(0))                       # the reset refilled the window
+        assert h.run("PreToolUse") is None
+
+
+def test_login_response_gives_model_only_limits_and_credit_spend():
+    with Home() as h:
+        with guard(h) as (g, _):
+            data = {"five_hour": None,
+                    "seven_day": {"utilization": 87.0, "resets_at": FUTURE},
+                    "limits": [{"kind": "weekly_all", "group": "weekly", "percent": 87, "resets_at": FUTURE, "scope": None},
+                               {"kind": "weekly_scoped", "group": "weekly", "percent": 5, "resets_at": FUTURE,
+                                "scope": {"model": {"id": None, "display_name": "Fable"}, "surface": None}},
+                               {"group": "weekly", "percent": "x", "scope": {"model": {"display_name": "Bad"}}},
+                               {"group": "daily", "percent": 9, "scope": {"model": {"display_name": "Other"}}},
+                               "junk", None],
+                    "spend": {"used": {"amount_minor": 1234, "currency": "USD", "exponent": 2},
+                              "limit": {"amount_minor": 50000, "currency": "USD", "exponent": 2}, "enabled": True}}
+            assert g.plan_windows(data) == [("Weekly (all models)", 87.0, FUTURE), ("Weekly (Fable)", 5.0, FUTURE)]
+            assert g.plan_spend(data) == {"enabled": True, "spent": 12.34, "limit": 500.0, "currency": "USD"}
+            off = {"spend": {"used": {"amount_minor": 0, "currency": "USD", "exponent": 2}, "limit": None, "enabled": False}}
+            assert g.plan_spend(off) == {"enabled": False, "spent": 0.0, "limit": None, "currency": "USD"}
+            for junk in ({}, {"spend": None}, {"spend": []}, None):
+                assert g.plan_spend(junk) is None
+            assert g.plan_spend({"spend": {"used": "x"}})["spent"] is None
+            assert g.plan_windows({"limits": "x"}) == [] and g.plan_windows({"limits": [{"scope": 3}]}) == []
+
+
+def test_check_reports_credits_and_field_names_without_values():
+    with Home() as h:
+        h.login(ORG)
+        with guard(h, RESERVE_USAGE_CREDIT_LOGIN_SOURCE="on") as (g, calls):
+            reply = {"seven_day": {"utilization": 87.0, "resets_at": FUTURE}, "mystery": {"secret": "v-123"},
+                     "empty": None, "spend": {"used": {"amount_minor": 250, "currency": "USD", "exponent": 2},
+                                              "limit": None, "enabled": True}}
+
+            class Reply(io.BytesIO):
+                def __enter__(self): return self
+                def __exit__(self, *a): return False
+            g.open_url = lambda req: Reply(json.dumps(reply).encode())
+            for args, want_fields in (((), False), (("--fields",), True)):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    assert g.cmd_check(args) == 0
+                out = buf.getvalue()
+                assert "Usage credits: on, 2.50 USD spent" in out and "v-123" not in out
+                assert ("mystery, seven_day, spend" in out) is want_fields and "empty" not in out
+            assert g.current_figure(g.load_cache())[0] == 87.0
+            assert "_fields" not in open(h.cache).read() and "mystery" not in open(h.cache).read()
+            assert g.record(g.load_cache())["windows"] == [["Weekly (all models)", 87.0, FUTURE]]
+
+
+# --- found by review ------------------------------------------------------------------------
+
+def spend_reading(h, spent, pct=100):
+    h.run("PostToolUse", raw=app_response(("5-hour limit", pct, FUTURE), extra=credits(spent)))
+
+
+def test_writers_at_the_same_time_do_not_lose_an_accepted_override():
+    import threading
+    with Home() as h:
+        h.run("PostToolUse", raw=five_hour(98))
+        for i in range(8):
+            sid = f"race{i}"
+            writers = [threading.Thread(target=cost, args=(h, f"other{i}-{n}", 1.0, 98)) for n in range(6)]
+            for w in writers:
+                w.start()
+            said = note(h.run("UserPromptSubmit", sid, prompt="continue anyway"))
+            for w in writers:
+                w.join()
+            assert "override accepted" in said
+            assert h.run("PreToolUse", sid) is None, f"round {i}: the override was lost"
+        with open(h.cache) as f:
+            assert len(json.load(f)["costs"]) == 48                 # and no status line write was lost
+        assert [n for n in os.listdir(h.state) if n.endswith((".tmp", ".lock"))] == []
+
+
+def test_a_save_keeps_what_another_process_wrote_meanwhile():
+    with Home() as h:
+        h.fig(50)
+        with guard(h) as (g, _):
+            mine = g.load_cache()
+            cost(h, "elsewhere", 3.0, five=60)                       # another process writes
+            g.part(mine, "overrides")["me"] = {"until": time.time() + 600}
+            g.record(mine)["note"] = "mine"
+            g.save_cache(mine)
+        with open(h.cache) as f:
+            c = json.load(f)
+        assert c["costs"]["elsewhere"][0] == 3.0 and "me" in c["overrides"]
+        assert c["orgs"][ORG]["note"] == "mine" and c["orgs"][ORG]["sl_pct"] == 60
+
+
+def test_allowance_survives_a_new_month_and_a_cleared_session():
+    five = {"RESERVE_USAGE_CREDIT_ALLOWANCE": "5"}
+    with Home() as h:
+        spend_reading(h, "40.00")
+        h.run("UserPromptSubmit", "m", prompt="continue anyway", env=five)
+        spend_reading(h, "0.00"); h.run("PreToolUse", "m", env=five) # the month rolled over
+        spend_reading(h, "3.00")
+        assert h.run("PreToolUse", "m", env=five) is None
+        spend_reading(h, "6.00")
+        out = h.run("PreToolUse", "m", env=five)
+        assert denied(out) and "(6.00 of 5.00" in reason(out)
+    with Home() as h:
+        cost(h, "k", 50.00)
+        h.run("UserPromptSubmit", "k", prompt="continue anyway", env=five)
+        cost(h, "k", 2.00); h.run("PreToolUse", "k", env=five)       # /clear put the cost back near 0
+        cost(h, "k", 4.00)
+        assert h.run("PreToolUse", "k", env=five) is None
+        cost(h, "k", 8.00)
+        out = h.run("PreToolUse", "k", env=five)
+        assert denied(out) and "(6.00 of 5.00" in reason(out)
+
+
+def test_old_spend_and_cost_figures_are_not_used():
+    with Home() as h:
+        h.fig(100, spend={"enabled": True, "spent": 10.0, "limit": 500.0, "currency": "USD",
+                          "at": time.time() - 10 * 86400})
+        assert "an old figure" in h.cli("status")[1]
+        assert "cannot be measured" in note(h.run("UserPromptSubmit", "s", prompt="continue anyway", env=ALLOW1))
+        assert h.read()["overrides"]["s"]["spent"] is None
+        spend_reading(h, "10.00")
+        assert "an old figure" not in h.cli("status")[1]
+    with Home() as h:                                                # a dead status line: plan spend takes over
+        spend_reading(h, "1.00")
+        with open(h.cache) as f:
+            c = json.load(f)
+        c["costs"] = {"q": [5.0, time.time() - 3600]}
+        with open(h.cache, "w") as f:
+            json.dump(c, f)
+        h.run("UserPromptSubmit", "q", prompt="continue anyway", env=ALLOW1)
+        spend_reading(h, "2.50")
+        out = h.run("PreToolUse", "q", env=ALLOW1)
+        assert denied(out) and "every session on this plan" in reason(out)
+
+
+def test_spend_seen_by_both_measures_is_counted_once():
+    with Home() as h:
+        spend_reading(h, "10.00"); cost(h, "both", 2.00)
+        h.run("UserPromptSubmit", "both", prompt="continue anyway", env=ALLOW1)
+        spend_reading(h, "10.60"); cost(h, "both", 2.60)             # the same 0.60, seen twice
+        assert h.run("PreToolUse", "both", env=ALLOW1) is None
+        assert abs(h.read()["overrides"]["both"]["used"] - 0.6) < 1e-9
+
+
+def test_a_second_measure_appearing_does_not_reset_the_allowance():
+    five = {"RESERVE_USAGE_CREDIT_ALLOWANCE": "5"}
+    with Home() as h:
+        spend_reading(h, "0.00")
+        h.run("UserPromptSubmit", "sw", prompt="continue anyway", env=five)
+        spend_reading(h, "30.00")
+        assert denied(h.run("PreToolUse", "sw", env=five))
+        cost(h, "sw", 12.00)                                         # the status line starts reporting
+        out = h.run("PreToolUse", "sw", env=five)
+        assert denied(out) and "(30.00 of 5.00" in reason(out)
+
+
+def test_status_line_survives_unreadable_percentages():
+    with Home() as h:
+        bad = json.dumps({"session_id": "u", "cost": {"total_cost_usd": 1.25},
+                          "rate_limits": {"five_hour": {"used_percentage": "abc"},
+                                          "seven_day": {"used_percentage": 99, "resets_at": time.time() + 9e5}}})
+        assert h.cli("statusline", stdin=bad) == (0, "wk 99%\n")
+        with open(h.cache) as f:
+            assert json.load(f)["costs"]["u"][0] == 1.25
+        assert denied(h.run("PreToolUse"))
+    with Home() as h:                                                # NaN must not hide a real window
+        nan = '{"rate_limits": {"five_hour": {"used_percentage": NaN}, "seven_day": {"used_percentage": 99}}}'
+        assert h.cli("statusline", stdin=nan) == (0, "wk 99%\n")
+        assert denied(h.run("PreToolUse"))
+        h.run("PostToolUse", raw=app_response(("5-hour limit", float("nan"), FUTURE), ("Weekly", 98, FUTURE)))
+        assert h.read()["app_pct"] == 98
+
+
+def test_a_failed_check_leaves_no_field_names_in_the_cache():
+    with Home() as h:
+        h.login(ORG)
+        with guard(h, RESERVE_USAGE_CREDIT_LOGIN_SOURCE="on") as (g, _):
+            class Reply(io.BytesIO):
+                def __enter__(self): return self
+                def __exit__(self, *a): return False
+            g.open_url = lambda req: Reply(json.dumps({"weird_key": {"a": 1}, "extra_usage": {}}).encode())
+            with contextlib.redirect_stdout(io.StringIO()):
+                assert g.cmd_check(("--fields",)) == 1
+            assert g.current_figure(g.load_cache())[0] is None
+        with open(h.cache) as f:
+            text = f.read()
+        assert "weird_key" not in text and "_fields" not in text and "ValueError" in text
+
+
+def test_set_tidies_what_it_saves_and_says_when_the_environment_wins():
+    with Home() as h:
+        assert h.cli("set", "allowance", "-0")[0] == 0
+        assert '"continue anyway": 0.00 per chat' in h.cli("status")[1]
+        assert "wind down at 90.5%" in h.cli("set", "warn", "90.5")[1]
+        code, out = h.cli("set", "allowance", "3", env={"RESERVE_USAGE_CREDIT_ALLOWANCE": "9"})
+        assert code == 0 and "RESERVE_USAGE_CREDIT_ALLOWANCE is set in the environment and wins" in out
+        assert "wins" not in h.cli("set", "allowance", "3")[1]
+
+
+def test_zero_allowance_gives_no_finish_note_before_anything_is_spent():
+    zero = {"RESERVE_USAGE_CREDIT_ALLOWANCE": "0"}
+    with Home() as h:
+        cost(h, "z0", 3.00)
+        h.run("UserPromptSubmit", "z0", prompt="continue anyway", env=zero)
+        assert h.run("PostToolUse", "z0", env=zero) is None
+
+
+def test_odd_hook_input_is_still_blocked_at_the_stop_percent():
+    with Home() as h:
+        h.fig(98)
+        for hook in ({"tool_name": None}, {"tool_name": "Bash", "tool_input": ["git status"]},
+                     {"tool_name": "Bash", "tool_input": None}, {"tool_name": 5}):
+            raw = json.dumps(dict(hook, hook_event_name="PreToolUse", session_id="odd"))
+            assert denied(h.run("PreToolUse", raw=raw)), hook
+        raw = json.dumps({"hook_event_name": "PreToolUse", "session_id": 7, "tool_name": "Read"})
+        assert denied(h.run("PreToolUse", raw=raw))
+        h.run("UserPromptSubmit", raw=json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": 7,
+                                                  "prompt": "continue anyway"}))
+        assert h.run("PreToolUse", raw=raw) is None                  # a numeric session id works throughout
+
+
+def test_desktop_chat_with_an_allowance_is_asked_for_a_spend_figure():
+    with Home() as h:
+        h.fig(100)
+        env = dict(DESKTOP, **ALLOW1)
+        h.run("UserPromptSubmit", "dk", prompt="continue anyway", env=env)
+        assert "no current figure for credit spend" in note(h.run("PostToolUse", "dk", env=env))
+        assert h.run("PostToolUse", "dk", env=env) is None           # throttled
+        assert h.run("PostToolUse", "dk", env=ALLOW1) is None        # a terminal has no such tool
+
+
+if __name__ == "__main__":
+    ran = 0
+    for k, v in list(globals().items()):
+        if k.startswith("test_"):
+            v(); ran += 1; print("PASS", k)
+    print(f"{ran} tests passed")

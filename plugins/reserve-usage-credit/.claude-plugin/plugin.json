@@ -1,0 +1,15 @@
+{
+  "name": "reserve-usage-credit",
+  "version": "0.1.0",
+  "description": "Keeps your usage credits for when you really need them: winds long-running Claude Code sessions down before a 5-hour or weekly plan limit is hit.",
+  "author": {
+    "name": "njvil"
+  },
+  "license": "MIT",
+  "keywords": [
+    "usage",
+    "limits",
+    "credits",
+    "hooks"
+  ]
+}

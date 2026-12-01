@@ -1,0 +1,989 @@
+#!/usr/bin/env python3
+"""reserve-usage-credit: wind Claude Code sessions down before a plan limit (5-hour or weekly) is hit,
+so work does not spill into paid usage credits unless you choose to spend them.
+
+As a hook (no arguments; reads the hook event on stdin):
+  PostToolUse       records the figure when a session calls a get_usage tool; at >= WARN % tells
+                    the model to wrap up.
+  PreToolUse        at >= STOP % denies new work and ends the turn (saving state stays allowed).
+  UserPromptSubmit  at >= STOP % adds a note so the model answers briefly without tools; the
+                    phrase "continue anyway" lifts the guard for that chat until the window resets.
+
+As a command:
+  reserve_usage_credit.py status              what the guard knows now, and from which source
+  reserve_usage_credit.py statusline [--quiet]  status line command: records the plan usage Claude Code
+                                     passes on stdin, prints a short usage line
+  reserve_usage_credit.py check               read the Claude Code login once and ask Anthropic for the
+                                     plan usage; prints the windows, never the token
+  reserve_usage_credit.py login-source on|off turn the login source on or off
+  reserve_usage_credit.py set warn N   percent at which sessions wind down (saved)
+  reserve_usage_credit.py set stop N   percent at which new work is blocked (saved)
+  reserve_usage_credit.py set allowance N|off
+                                     usage credits one chat may spend after "continue anyway"
+                                     before new work is blocked again (off = no cap)
+  reserve_usage_credit.py statusline-command  copy this script to the state folder (a path that survives
+                                     plugin updates) and print the status line command to use
+
+Usage sources. A reading belongs to one plan (organisation); the cache keeps one record per plan,
+so sessions on the same plan share a reading and a session on another plan never sees it.
+  1. Status line data (documented). Claude Code passes rate_limits to the status line command.
+  2. A get_usage tool result (the desktop app has one), captured when any session calls it.
+  3. The Claude Code login (OFF unless you turn it on). Reads the login Claude Code stored on
+     this machine (macOS Keychain, or .credentials.json in the Claude config folder) and sends
+     it to https://api.anthropic.com/api/oauth/usage, the endpoint behind /usage. That endpoint
+     is not publicly documented and may change. The token goes nowhere else (redirects are
+     refused) and is never printed, logged or written.
+
+Every plan window counts: the 5-hour one and each weekly one. The guard acts on the fullest
+window and names it. A reading stops counting once its window's reset time has passed.
+
+Off switches: env RESERVE_USAGE_CREDIT=off, or a file named "off" in the state folder.
+Thresholds: saved with "set warn" / "set stop" (defaults 90 and 97); the env variables
+RESERVE_USAGE_CREDIT_WARN and RESERVE_USAGE_CREDIT_STOP win over the saved values.
+Credit allowance: saved with "set allowance"; env RESERVE_USAGE_CREDIT_ALLOWANCE wins. It is
+measured from the session cost the status line reports (this session only, an estimate at API
+prices) or, failing that, from the plan's usage-credit spend (every session on the plan).
+RESERVE_USAGE_CREDIT_LOGIN_SOURCE=on|off overrides the saved login-source setting.
+State folder: <Claude config folder>/reserve-usage-credit (cache.json, config.json).
+Any error in hook mode fails open: the hook does nothing.
+"""
+import copy
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.request
+
+BASE = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(os.path.expanduser("~"), ".claude")
+STATE = os.path.join(BASE, "reserve-usage-credit")
+CACHE = os.path.join(STATE, "cache.json")
+CONFIG = os.path.join(STATE, "config.json")
+OFF_FILE = os.path.join(STATE, "off")
+USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+FETCH_SECS = 120          # how often to retry the login source
+FIGURE_SECS = 600         # how long a status line or get_usage reading counts as current
+SLOW_FIGURE_SECS = 3600   # the same, for a weekly-only plan while it is below NEAR
+SLOW_MIN_RESET_SECS = 6 * 3600  # a window that resets sooner than this is never "slow"
+NUDGE_SECS = 600          # reminder interval per session
+NUDGE_SECS_NEAR = 120     # reminder interval once the last reading is >= NEAR
+HINT_SECS = 86400         # how often to say that no usage source is set up
+KEEP_SECS = 7 * 86400     # per-session notes older than this are dropped
+NEAR = 75.0
+ALLOWANCE_NEAR = 0.75     # share of the credit allowance at which the session is told to finish
+SPEND_SECS = 900          # how long a cost or credit-spend figure counts as current
+CREDITS_FROM = 99.5       # plan usage (percent) from which further work is paid from usage credits
+RESET_TIP = (" If this plan was given a free limit reset, using it refills the limit without "
+             "spending credits: Settings > Usage > Limit resets in Claude on the web, the desktop "
+             "app or the mobile app (it cannot be used from inside Claude Code).")
+# The phrase must be the whole message (a leading "ok," or "yes" is fine), so text that merely
+# quotes it, such as a pasted log or another agent's report, never lifts the guard.
+OVERRIDE_PHRASE = re.compile(
+    r"\s*(?:(?:ok|okay|yes|please)[,.!]?\s+)*(?:continue anyway|override (?:the )?guard)[.!]?\s*", re.I)
+OVERRIDE_MAX_SECS = 8 * 86400  # an override never outlives a weekly window
+SAVE_STATE_TOOLS = {"Write", "Edit", "NotebookEdit"}
+# One plain git command: no second command, substitution, redirect or --output.
+PLAIN = r"[^;&|<>$`\n\r]"
+SAVE_STATE_BASH = re.compile(
+    rf"\s*(cd {PLAIN}+&&\s*)?git (-C \S+ )?(add|commit|status|diff)\b(?!{PLAIN}*--output){PLAIN}*")
+SOURCES = (("app", "get_usage tool"), ("sl", "status line"))
+WINDOW_KEYS = {"Claude Code login": "windows", "get_usage tool": "app_windows", "status line": "sl_windows"}
+
+
+def load_json(path):
+    try:
+        with open(path) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_json(path, data):
+    os.makedirs(STATE, exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    try:
+        with open(tmp, "w") as f:
+            json.dump(data, f)
+        for attempt in range(4):  # on Windows the swap fails while another process reads the file
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if attempt == 3:
+                    raise
+                time.sleep(0.05)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
+def number(raw, lo, hi):
+    """`raw` as a float within [lo, hi], or None (also for True/False and unreadable text)."""
+    if isinstance(raw, bool) or raw is None:
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if lo <= value <= hi else None
+
+
+def setting(name, default, lo, hi):
+    """A saved number: env RESERVE_USAGE_CREDIT_<NAME> wins, then config.json, then `default`.
+    A value that is unreadable or out of range is ignored, never an error."""
+    for raw in (os.environ.get("RESERVE_USAGE_CREDIT_" + name.upper()), load_json(CONFIG).get(name)):
+        value = number(raw, lo, hi)
+        if value is not None:
+            return value
+    return default
+
+
+WARN = setting("warn", 90.0, 1, 100)
+STOP = setting("stop", 97.0, 1, 100)
+MAX_ALLOWANCE = 1e9
+
+
+def credit_allowance():
+    """Usage credits one chat may spend after an override, or None for no cap. "off" in the
+    environment switches a saved allowance off."""
+    if os.environ.get("RESERVE_USAGE_CREDIT_ALLOWANCE", "").strip().lower() == "off":
+        return None
+    return setting("allowance", None, 0, MAX_ALLOWANCE)
+
+
+def part(cache, key):
+    """cache[key] as a dict, replacing anything else found there (a damaged file heals itself)."""
+    if not isinstance(cache.get(key), dict):
+        cache[key] = {}
+    return cache[key]
+
+
+_BASE = {}       # the cache as this process last read or wrote it
+_FIELDS = []     # names of the fields the usage address last returned with a value
+MISSING = object()
+
+
+def load_cache():
+    global _BASE
+    cache = load_json(CACHE)
+    _BASE = copy.deepcopy(cache)
+    return cache
+
+
+def merge(mine, base, disk):
+    """Bring into `mine`, in place, what another process changed on disk since `base` was read,
+    wherever this process did not change the same entry itself."""
+    for key in set(mine) | set(base) | set(disk):
+        m, b, d = mine.get(key, MISSING), base.get(key, MISSING), disk.get(key, MISSING)
+        if isinstance(m, dict) and isinstance(d, dict):
+            merge(m, b if isinstance(b, dict) else {}, d)
+        elif m == b and d != b:
+            if d is MISSING:
+                mine.pop(key, None)
+            else:
+                mine[key] = d
+
+
+def take_lock():
+    """Create the cache's lock file; returns its path, or None when it cannot be had within a
+    second (the write then goes ahead unlocked). A lock older than 5 seconds is a leftover."""
+    path = CACHE + ".lock"
+    deadline = time.time() + 1.0
+    while True:
+        try:
+            os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            return path
+        except FileExistsError:
+            try:
+                if time.time() - os.path.getmtime(path) > 5:
+                    os.remove(path)
+                    continue
+            except OSError:
+                pass
+            if time.time() > deadline:
+                return None
+            time.sleep(0.01)
+        except OSError:
+            return None
+
+
+def save_cache(c):
+    """Write the cache. Hooks and the status line run as separate processes and all write this
+    file, so the write re-reads it under a lock and keeps what the others changed."""
+    global _BASE
+    now = time.time()
+    num = (int, float)
+    for key, keep in (("warned", lambda v: isinstance(v, num) and now - v < KEEP_SECS),
+                      ("overrides", lambda v: override_until(v) > now),
+                      ("costs", lambda v: isinstance(v, list) and len(v) == 2
+                       and isinstance(v[1], num) and now - v[1] < KEEP_SECS)):
+        section = part(c, key)
+        for k in [k for k, v in section.items() if not keep(v)]:
+            del section[k]
+    os.makedirs(STATE, exist_ok=True)
+    held = take_lock()
+    try:
+        merge(c, _BASE, load_json(CACHE))
+        save_json(CACHE, c)
+        _BASE = copy.deepcopy(c)
+    finally:
+        if held:
+            try:
+                os.remove(held)
+            except OSError:
+                pass
+
+
+def override_until(entry):
+    """When an override ends (epoch seconds); 0 for anything unreadable. An entry is a record
+    {"until": ...}; a bare number, written by an earlier version, still counts."""
+    if isinstance(entry, dict):
+        entry = entry.get("until")
+    return entry if isinstance(entry, (int, float)) and not isinstance(entry, bool) else 0
+
+
+def login_source_on():
+    """True only when the user turned the login source on (env beats the saved setting)."""
+    env = os.environ.get("RESERVE_USAGE_CREDIT_LOGIN_SOURCE", "").lower()
+    if env in ("on", "off"):
+        return env == "on"
+    return load_json(CONFIG).get("login_source") is True
+
+
+class OtherPlan(Exception):
+    """The stored login belongs to a different plan than this session."""
+
+
+def desktop_session():
+    return os.environ.get("CLAUDE_CODE_ENTRYPOINT") == "claude-desktop"
+
+
+def desktop_without_plan():
+    """True for a desktop-app session that was not told its plan."""
+    return desktop_session() and not os.environ.get("CLAUDE_CODE_ORGANIZATION_UUID")
+
+
+def session_org(cache):
+    """Which plan this session is on: the id the app sets; for the command-line tool the stored
+    login's, else 'cli'; 'desktop' for a desktop session that was not told its plan."""
+    if desktop_without_plan():
+        return "desktop"
+    return str(os.environ.get("CLAUDE_CODE_ORGANIZATION_UUID") or cache.get("cli_org") or "cli")
+
+
+def record(cache):
+    """This session's plan record inside the cache (created on first use)."""
+    return part(part(cache, "orgs"), session_org(cache))
+
+
+def read_login():
+    """The login Claude Code stored on this machine (a dict with accessToken, expiresAt and
+    maybe organizationUuid). macOS keeps it in the Keychain; Linux and Windows, and macOS when
+    the Keychain refused the write, keep it in .credentials.json in the Claude config folder.
+    With CLAUDE_CONFIG_DIR set, Claude Code keys its Keychain entry to that folder, so the
+    default entry would be some other login: only the file is read then."""
+    raw = ""
+    if sys.platform == "darwin" and not os.environ.get("CLAUDE_CONFIG_DIR"):
+        raw = subprocess.run(
+            ["security", "find-generic-password", "-s", "Claude Code-credentials", "-w"],
+            capture_output=True, text=True, timeout=5,
+        ).stdout
+    if not raw.strip():
+        path = os.path.join(BASE, ".credentials.json")
+        if not os.path.exists(path):
+            raise RuntimeError("no stored login")
+        with open(path) as f:
+            raw = f.read()
+    return json.loads(raw)["claudeAiOauth"]
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse every redirect, so the login can only ever reach USAGE_URL's own host."""
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def open_url(req):
+    return urllib.request.build_opener(NoRedirect()).open(req, timeout=8)
+
+
+def fetch_windows(cache):
+    """Plan windows from the login source, as [(label, percent, resets)]. Raises on any problem.
+    The token is sent to USAGE_URL only and is never returned, printed or stored."""
+    if desktop_without_plan():
+        raise OtherPlan()  # the stored login is the command-line tool's, maybe another plan
+    oauth = read_login()
+    login_org = oauth.get("organizationUuid")
+    want = os.environ.get("CLAUDE_CODE_ORGANIZATION_UUID")
+    if want and login_org and want != login_org:
+        raise OtherPlan()
+    if login_org and not want:
+        cache["cli_org"] = login_org
+    if oauth.get("expiresAt", 0) / 1000 < time.time():
+        raise RuntimeError("stored login expired")
+    req = urllib.request.Request(
+        USAGE_URL,
+        headers={"Authorization": f"Bearer {oauth['accessToken']}",
+                 "anthropic-beta": "oauth-2025-04-20"},
+    )
+    with open_url(req) as r:
+        data = json.load(r)
+    global _FIELDS
+    _FIELDS = sorted(k for k, v in data.items() if v is not None) if isinstance(data, dict) else []
+    windows = plan_windows(data)
+    if fullest(windows) is None:
+        raise ValueError("no usage window in response")
+    store_spend(cache, plan_spend(data))
+    return windows
+
+
+def plan_windows(data):
+    """(label, percent, resets) for the 5-hour and weekly windows in a usage object: the login
+    source's response or the status line's rate_limits. Other entries (extra usage, spend limits,
+    credits) are not plan limits."""
+    windows = []
+    for key, w in (data or {}).items():
+        if not isinstance(w, dict) or not (key == "five_hour" or key.startswith("seven_day")):
+            continue
+        pct = number(w.get("utilization", w.get("used_percentage")), 0, 1e6)
+        if pct is not None:
+            label = "5-hour" if key == "five_hour" else \
+                "Weekly (" + (key[len("seven_day_"):].replace("_", " ") or "all models") + ")"
+            windows.append((label, pct, w.get("resets_at")))
+    # Model-only weekly limits (for example a Fable-only one) can appear just in "limits".
+    limits = (data or {}).get("limits")
+    for item in limits if isinstance(limits, list) else []:
+        try:
+            model = item["scope"]["model"]["display_name"]
+            window = (f"Weekly ({model})", number(item["percent"], 0, 1e6), item.get("resets_at"))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if model and window[1] is not None and item.get("group") == "weekly" and window[0] not in [w[0] for w in windows]:
+            windows.append(window)
+    return windows
+
+
+def money(obj):
+    """An amount from {"amount_minor": 1234, "exponent": 2} (12.34), or None."""
+    try:
+        return obj["amount_minor"] / 10 ** obj["exponent"]
+    except (KeyError, TypeError, ValueError, ZeroDivisionError, OverflowError):
+        return None
+
+
+def plan_spend(data):
+    """Usage-credit spend in a login-source response, or None when it reports none."""
+    spend = (data or {}).get("spend")
+    if not isinstance(spend, dict):
+        return None
+    used = spend.get("used") if isinstance(spend.get("used"), dict) else {}
+    return {"enabled": spend.get("enabled") is True, "spent": money(used),
+            "limit": money(spend.get("limit")), "currency": used.get("currency")}
+
+
+def app_spend(obj):
+    """Usage-credit spend in a get_usage tool response, however it is wrapped, or None."""
+    if isinstance(obj, str):
+        try:
+            return app_spend(json.loads(obj))
+        except Exception:
+            return None
+    if isinstance(obj, dict):
+        extra = obj.get("extraUsage")
+        if isinstance(extra, dict):
+            return {"enabled": extra.get("enabled") is True,
+                    "spent": number(extra.get("spent"), 0, MAX_ALLOWANCE),
+                    "limit": number(extra.get("monthlyLimit"), 0, MAX_ALLOWANCE),
+                    "currency": extra.get("currency")}
+        obj = list(obj.values())
+    if isinstance(obj, list):
+        for value in obj:
+            found = app_spend(value)
+            if found:
+                return found
+    return None
+
+
+def store_spend(cache, spend):
+    """Remember the plan's usage-credit spend for this session's plan."""
+    if spend:
+        record(cache)["spend"] = dict(spend, at=time.time())
+
+
+def fullest(windows):
+    """The (label, percent, resets) window with the highest percent among those not yet reset."""
+    live = [w for w in windows if not reset_passed(w[2])]
+    return max(live, key=lambda w: w[1]) if live else None
+
+
+def app_windows(obj):
+    """Every plan window in a get_usage tool response, however it is wrapped."""
+    if isinstance(obj, str):
+        try:
+            return app_windows(json.loads(obj))
+        except Exception:
+            return []
+    if isinstance(obj, dict):
+        if obj.get("label") and "percentUsed" in obj:
+            pct = number(obj["percentUsed"], 0, 1e6)
+            return [(str(obj["label"]), pct, obj.get("resetsAt"))] if pct is not None else []
+        obj = list(obj.values())
+    if isinstance(obj, list):
+        return [w for v in obj for w in app_windows(v)]
+    return []
+
+
+def is_five_hour(label):
+    return "5-hour" in str(label)
+
+
+def slow_moving(windows):
+    """True only with proof that a reading is weekly windows alone: each is labelled weekly, none
+    is the 5-hour one, and each resets more than SLOW_MIN_RESET_SECS from now."""
+    def weekly_and_far(w):
+        ts = reset_ts(w[2])
+        return "week" in str(w[0]).lower() and not is_five_hour(w[0]) \
+            and ts is not None and ts - time.time() > SLOW_MIN_RESET_SECS
+    return bool(windows) and all(weekly_and_far(w) for w in windows)
+
+
+def limit_name(label):
+    """'5-hour plan limit' or e.g. 'Weekly (all models) plan limit'."""
+    return "5-hour plan limit" if is_five_hour(label) or not label else f"{label} plan limit"
+
+
+def store_reading(cache, prefix, windows):
+    """Record the fullest of `windows` as source `prefix`'s reading for this session's plan."""
+    hit = fullest(windows)
+    if not hit:
+        return False
+    record(cache).update({
+        f"{prefix}_label": hit[0], f"{prefix}_pct": hit[1], f"{prefix}_resets": hit[2],
+        f"{prefix}_at": time.time(), f"{prefix}_slow": slow_moving(windows),
+        f"{prefix}_windows": [list(w) for w in windows]})
+    save_cache(cache)
+    return True
+
+
+def current_figure(cache):
+    """Fullest window for this session's plan: (percent, resets, label, source name), or four
+    Nones. The login source wins while it is on and working; otherwise the newer of the status
+    line and get_usage readings."""
+    now = time.time()
+    rec = record(cache)
+    if login_source_on():
+        if now - rec.get("fetched", 0) >= FETCH_SECS:
+            rec["fetched"] = now
+            save_cache(cache)
+            try:
+                windows = fetch_windows(cache)
+                label, pct, resets = fullest(windows)
+                rec = record(cache)  # the first fetch can name the command-line plan
+                rec.update(pct=pct, resets_at=resets, label=label, error=None,
+                           windows=[list(w) for w in windows])
+            except Exception as e:  # cache the failure too, so a broken source is not hammered
+                rec.update(pct=None, resets_at=None, label=None, windows=None,
+                           error=f"{type(e).__name__} {getattr(e, 'code', '')}".strip())
+            rec["fetched"] = now
+            save_cache(cache)
+        # A reading whose window has already reset says nothing about the new window.
+        if rec.get("pct") is not None and not reset_passed(rec.get("resets_at")):
+            return rec["pct"], rec.get("resets_at"), rec.get("label"), "Claude Code login"
+    best = None
+    for prefix, name in SOURCES:
+        pct, at = rec.get(f"{prefix}_pct"), rec.get(f"{prefix}_at", 0)
+        slow = rec.get(f"{prefix}_slow") is True and (pct or 0) < NEAR
+        if pct is None or now - at >= (SLOW_FIGURE_SECS if slow else FIGURE_SECS) \
+                or reset_passed(rec.get(f"{prefix}_resets")):
+            continue
+        if best is None or at > best[0]:
+            best = (at, pct, rec.get(f"{prefix}_resets"), rec.get(f"{prefix}_label"), name)
+    return best[1:] if best else (None, None, None, None)
+
+
+def reset_ts(resets):
+    """Epoch seconds from a reset time (ISO text or epoch seconds), or None if unreadable."""
+    if isinstance(resets, bool) or resets is None:
+        return None
+    try:
+        ts = float(resets)
+        return ts / 1000 if ts > 1e11 else ts  # a value that large is milliseconds
+    except (TypeError, ValueError):
+        pass
+    try:
+        from datetime import datetime
+        text = re.sub(r"\.\d+", "", str(resets).strip()).replace("Z", "+00:00")
+        return datetime.fromisoformat(text).timestamp()
+    except Exception:
+        return None
+
+
+def reset_passed(resets):
+    ts = reset_ts(resets)
+    return ts is not None and ts <= time.time()
+
+
+def come_back(resets):
+    """' Type "continue" in this chat after 05:30.' in local time (with the day when it is more
+    than 12 hours away), or ''."""
+    ts = reset_ts(resets)
+    if ts is None:
+        return ""
+    fmt = "%H:%M" if ts - time.time() < 12 * 3600 else "%a %d %b %H:%M"
+    return f' Type "continue" in this chat after {time.strftime(fmt, time.localtime(ts + 60))}.'
+
+
+def session_id(hook):
+    return str(hook.get("session_id", "?"))
+
+
+def overridden(cache, hook):
+    """True while this chat has an override from the override phrase."""
+    return time.time() < override_until(part(cache, "overrides").get(session_id(hook)))
+
+
+def fresh(at):
+    return isinstance(at, (int, float)) and not isinstance(at, bool) and time.time() - at < SPEND_SECS
+
+
+def session_cost(cache, sid):
+    """The session's running cost as the status line reported it in the last SPEND_SECS, or None."""
+    entry = part(cache, "costs").get(sid)
+    if isinstance(entry, list) and len(entry) == 2 and fresh(entry[1]):
+        return number(entry[0], 0, MAX_ALLOWANCE)
+    return None
+
+
+def plan_spent(cache):
+    """The plan's usage-credit spend as a source reported it in the last SPEND_SECS, or None."""
+    spend = record(cache).get("spend")
+    if isinstance(spend, dict) and fresh(spend.get("at")):
+        return number(spend.get("spent"), 0, MAX_ALLOWANCE)
+    return None
+
+
+def credits_used(cache, hook, pct):
+    """(amount, what it measures) of usage credits this chat has spent since its override, or
+    (None, None) when no current figure reports spend. Each call adds the rise since the last
+    one, taken from the session cost when there is one, else from the plan's credit spend; a
+    figure that went down (a new month, /clear) just becomes the new starting point. The session
+    cost also covers work the plan still pays for, so its rises count only once the plan reads
+    as used up."""
+    entry = part(cache, "overrides").get(session_id(hook))
+    if not isinstance(entry, dict):
+        return None, None
+    basis, changed = None, False
+    for key, now_value, name in (
+            ("cost", session_cost(cache, session_id(hook)), "this session's cost, estimated at API prices"),
+            ("spent", plan_spent(cache), "usage credits spent by every session on this plan")):
+        if now_value is None:
+            continue
+        last = number(entry.get(key), 0, MAX_ALLOWANCE)
+        if basis is None:
+            basis = name
+            covered = key == "cost" and pct is not None and pct < CREDITS_FROM
+            if last is not None and now_value > last and not covered:
+                entry["used"] = (number(entry.get("used"), 0, MAX_ALLOWANCE) or 0.0) + now_value - last
+        if last != now_value:
+            entry[key] = now_value
+            changed = True
+    if changed:
+        save_cache(cache)
+    if basis is None:
+        return None, None
+    return number(entry.get("used"), 0, MAX_ALLOWANCE) or 0.0, basis
+
+
+def last_reading(rec):
+    for key in ("pct", "app_pct", "sl_pct"):
+        if rec.get(key) is not None:
+            return rec[key]
+    return 0
+
+
+def nudge_due(cache, hook):
+    """True at most once per interval per session; records the nudge."""
+    interval = NUDGE_SECS_NEAR if last_reading(record(cache)) >= NEAR else NUDGE_SECS
+    sid = session_id(hook)
+    warned = part(cache, "warned")
+    if time.time() - warned.get(sid, 0) < interval:
+        return False
+    warned[sid] = time.time()
+    save_cache(cache)
+    return True
+
+
+def saving_state(hook):
+    tool = str(hook.get("tool_name") or "")
+    if tool in SAVE_STATE_TOOLS or tool.endswith("get_usage"):
+        return True
+    if tool == "Bash":
+        tool_input = hook.get("tool_input")
+        command = tool_input.get("command", "") if isinstance(tool_input, dict) else ""
+        return bool(SAVE_STATE_BASH.fullmatch(str(command)))
+    return False
+
+
+def until(resets):
+    """'2h 12m' or '3d 10h' from a reset time, or '' if it cannot be read."""
+    ts = reset_ts(resets)
+    if ts is None or ts <= time.time():
+        return ""
+    secs = ts - time.time()
+    if secs >= 86400:
+        return f"{int(secs // 86400)}d {int(secs % 86400 // 3600)}h"
+    return f"{int(secs // 3600)}h {int(secs % 3600 // 60)}m"
+
+
+def emit(obj):
+    print(json.dumps(obj))
+    sys.exit(0)
+
+
+def context(event, text):
+    emit({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}})
+
+
+def no_figure(cache, hook, event):
+    """With no reading: a desktop session is asked to call its get_usage tool; anywhere else the
+    user is told, at most once a day, that no usage source is set up."""
+    if event != "PostToolUse":
+        return
+    if desktop_session():
+        if nudge_due(cache, hook):
+            context("PostToolUse", (
+                "reserve-usage-credit: there is no current plan usage figure. If you have a get_usage "
+                "tool, call it once now, then carry on with the task at full scope; if you do "
+                "not have one, carry on and do not guess a figure. Until a reading shows "
+                f"{WARN:.0f}% or more, usage is not a reason to shorten, defer or skip anything."))
+        return
+    if time.time() - cache.get("hint_at", 0) >= HINT_SECS:
+        cache["hint_at"] = time.time()
+        save_cache(cache)
+        context("PostToolUse", (
+            "reserve-usage-credit: no usage source is set up, so the guard is not watching this plan's "
+            "limits. Carry on with the task at full scope. In your next reply to the user, add "
+            "one line saying that /reserve-usage-credit:setup turns a source on."))
+
+
+def hook_main():
+    if os.environ.get("RESERVE_USAGE_CREDIT", "").lower() == "off" or os.path.exists(OFF_FILE):
+        return
+    try:
+        hook = json.load(sys.stdin)
+    except Exception:
+        return
+    if not isinstance(hook, dict):
+        return
+    event = hook.get("hook_event_name")
+    cache = load_cache()
+
+    if event == "PostToolUse" and str(hook.get("tool_name", "")).endswith("get_usage"):
+        store_spend(cache, app_spend(hook.get("tool_response")))
+        store_reading(cache, "app", app_windows(hook.get("tool_response")))
+
+    pct, resets, label, _source = current_figure(cache)
+    name = limit_name(label)
+
+    if event == "UserPromptSubmit" and OVERRIDE_PHRASE.fullmatch(str(hook.get("prompt") or "")):
+        sid = session_id(hook)
+        part(cache, "overrides")[sid] = {
+            "until": min(reset_ts(resets) or time.time() + 5 * 3600, time.time() + OVERRIDE_MAX_SECS),
+            "cost": session_cost(cache, sid), "spent": plan_spent(cache)}
+        save_cache(cache)
+        context("UserPromptSubmit", (
+            "reserve-usage-credit: override accepted for this chat only, until the current usage window "
+            "resets. Work past the limit here may draw on usage credits." + allowance_terms(cache)))
+    if overridden(cache, hook):
+        spent_out = allowance_check(cache, hook, event, pct)
+        if not spent_out:
+            return
+        if event == "PreToolUse" and not saving_state(hook):
+            emit({"continue": False, "stopReason": spent_out,
+                  "hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                         "permissionDecisionReason": spent_out}})
+        if event == "UserPromptSubmit":
+            context("UserPromptSubmit", spent_out)
+        return
+
+    if pct is None:
+        no_figure(cache, hook, event)
+        return
+    when = f" (resets in {until(resets)})" if until(resets) else ""
+
+    if event == "PreToolUse" and pct >= STOP and not saving_state(hook):
+        msg = (f"reserve-usage-credit: {name} at {pct:.0f}%{when}. New work is blocked so this "
+               "session does not run past the limit and into usage credits. Saving state "
+               "(Write, Edit, a one-line git add or commit) is still allowed; do that if needed, report, and "
+               f"stop.{come_back(resets)} To override in this chat only, type \"continue anyway\"."
+               + RESET_TIP)
+        emit({
+            "continue": False,
+            "stopReason": msg,
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": msg,
+            },
+        })
+
+    if event == "PostToolUse" and pct >= WARN and nudge_due(cache, hook):
+        context("PostToolUse", (
+            f"reserve-usage-credit: {name} at {pct:.0f}%{when}. Wind down: start no new step, but "
+            "finish the one you are on and run the checks that settle the work already done. A "
+            "read or a command is cheap; do not skip one or report something unverified because "
+            "of usage. Then commit or write state to a file, report where things stand, and end "
+            f"the turn. New work is blocked at {STOP:.0f}%."))
+
+    if event == "UserPromptSubmit" and pct >= STOP:
+        context("UserPromptSubmit", (
+            f"reserve-usage-credit: {name} at {pct:.0f}%{when}; new work is blocked. Do not start "
+            "new work. Saving state (Write, Edit, git add/commit) is still allowed if something is "
+            f"unsaved. Answer briefly, and tell the user:{come_back(resets)} To override in this "
+            "chat only, they can type \"continue anyway\"." + RESET_TIP))
+
+
+def amount(value, currency=None):
+    return f"{value:.2f}" + (f" {currency}" if currency else "")
+
+
+def allowance_terms(cache):
+    """What the override message says about usage credits in this chat."""
+    spend = record(cache).get("spend")
+    off = " Usage credits are switched off for this plan, so at 100% the session waits for the " \
+          "reset instead." if isinstance(spend, dict) and spend.get("enabled") is False else ""
+    allowance = credit_allowance()
+    if allowance is None:
+        return off
+    return (f"{off} This chat's credit allowance is {amount(allowance)}: once that much is spent, "
+            "new work is blocked again. If nothing here reports credit spend, the allowance "
+            "cannot be measured and does not apply.")
+
+
+def allowance_check(cache, hook, event, pct):
+    """For a chat with an override: '' while it may keep working, else the message that blocks
+    it because its credit allowance is spent. Near the allowance it is told once to finish."""
+    allowance = credit_allowance()
+    if allowance is None:
+        return ""
+    used, basis = credits_used(cache, hook, pct)
+    if used is None:
+        if event == "PostToolUse" and desktop_session() and nudge_due(cache, hook):
+            context("PostToolUse", (
+                "reserve-usage-credit: this chat has a credit allowance but no current figure for "
+                "credit spend. If you have a get_usage tool, call it once now, then carry on."))
+        return ""
+    entry = part(cache, "overrides")[session_id(hook)]
+    if used > 0 and used >= allowance:
+        return (f"reserve-usage-credit: this chat has used its credit allowance ({amount(used)} of "
+                f"{amount(allowance)}, measured as {basis}). New work is blocked. Saving state "
+                "(Write, Edit, a one-line git add or commit) is still allowed; do that if needed, "
+                "report, and stop. To allow the same amount again in this chat, the user can type "
+                "\"continue anyway\".")
+    if event == "PostToolUse" and used > 0 and used >= allowance * ALLOWANCE_NEAR and not entry.get("told"):
+        entry["told"] = True
+        save_cache(cache)
+        context("PostToolUse", (
+            f"reserve-usage-credit: {amount(used)} of this chat's {amount(allowance)} credit allowance "
+            f"is spent (measured as {basis}). Finish the step you are on, save state and report; "
+            "new work is blocked once the allowance is spent."))
+    return ""
+
+
+def when_text(resets):
+    """' (resets Thu 03 Dec 09:00, in 1d 6h)' in local time, or ''."""
+    ts = reset_ts(resets)
+    if ts is None or not until(resets):
+        return ""
+    return f" (resets {time.strftime('%a %d %b %H:%M', time.localtime(ts))}, in {until(resets)})"
+
+
+def describe(windows):
+    return [f"  {label}: {pct:.0f}%{when_text(resets)}" for label, pct, resets in windows]
+
+
+def describe_spend(spend):
+    """One line on the plan's usage credits, or '' when no source reported them."""
+    if not isinstance(spend, dict):
+        return ""
+    if not spend.get("enabled"):
+        return "Usage credits: off for this plan (at 100% sessions wait for the reset)"
+    spent, limit, cur = spend.get("spent"), spend.get("limit"), spend.get("currency")
+    return "Usage credits: on" + (f", {amount(spent, cur)} spent" if spent is not None else "") \
+        + (f" of a {amount(limit, cur)} limit" if limit is not None else "") \
+        + ("" if fresh(spend.get("at")) else " (an old figure; it is not used for the allowance)")
+
+
+def cmd_status():
+    cache = load_cache()
+    print(f"State folder: {STATE}")
+    print(f"Plan record: {session_org(cache)}")
+    print(f"Thresholds: wind down at {WARN:.0f}%, block new work at {STOP:.0f}%")
+    allowance = credit_allowance()
+    print("Credit allowance after \"continue anyway\": "
+          + ("no cap" if allowance is None else f"{amount(allowance)} per chat"))
+    print(f"Login source: {'on' if login_source_on() else 'off'}")
+    pct, resets, label, source = current_figure(cache)
+    rec = record(cache)
+    if login_source_on() and rec.get("error"):
+        print(f"Login source problem: {rec['error']}")
+    if pct is None:
+        print("Current reading: none (the guard is not watching until a source reports)")
+        return 1
+    print(f"Current reading: {limit_name(label)} at {pct:.0f}%, from the {source}")
+    if until(resets):
+        print(f"Resets in: {until(resets)}")
+    windows = rec.get(WINDOW_KEYS.get(source, ""))
+    if isinstance(windows, list):
+        live = [w for w in windows if isinstance(w, list) and len(w) == 3 and not reset_passed(w[2])]
+        if live:
+            print("Every window, and when it resets (local time):")
+            print("\n".join(describe(live)))
+    if describe_spend(rec.get("spend")):
+        print(describe_spend(rec.get("spend")))
+    return 0
+
+
+def cmd_statusline(args):
+    try:
+        data = json.load(sys.stdin)
+    except Exception:
+        return 0
+    data = data if isinstance(data, dict) else {}
+    cache = load_cache()
+    windows = plan_windows(data.get("rate_limits") if isinstance(data.get("rate_limits"), dict) else None)
+    cost = number((data.get("cost") or {}).get("total_cost_usd") if isinstance(data.get("cost"), dict)
+                  else None, 0, MAX_ALLOWANCE)
+    if cost is not None and data.get("session_id"):
+        part(cache, "costs")[str(data["session_id"])] = [cost, time.time()]
+        save_cache(cache)
+    if windows:
+        store_reading(cache, "sl", windows)
+    if "--quiet" not in args:
+        short = {"5-hour": "5h", "Weekly (all models)": "wk"}
+        print(" | ".join(f"{short.get(label, label)} {pct:.0f}%" for label, pct, _ in windows)
+              or "usage: no plan data")
+    return 0
+
+
+def cmd_check(args=()):
+    if os.environ.get("RESERVE_USAGE_CREDIT_LOGIN_SOURCE", "").lower() == "off":
+        print("The login source is switched off by RESERVE_USAGE_CREDIT_LOGIN_SOURCE=off; nothing was read.")
+        return 2
+    cache = load_cache()
+    try:
+        windows = fetch_windows(cache)
+    except OtherPlan:
+        print("The stored Claude Code login is for a different plan than this session.")
+        return 2
+    except Exception as e:
+        # Only the error's type and HTTP status: its text could carry the login.
+        print(f"Login source failed: {type(e).__name__} {getattr(e, 'code', '')}".strip())
+        print("If the login is missing or expired, run /login in Claude Code and try again.")
+        return 1
+    save_cache(cache)
+    if "--fields" in args:
+        print("Fields the usage address returned with a value (names only): " + ", ".join(_FIELDS))
+    print("Login source works. Plan usage now:")
+    print("\n".join(describe(windows)))
+    if describe_spend(record(cache).get("spend")):
+        print(describe_spend(record(cache).get("spend")))
+    return 0
+
+
+def cmd_login_source(args):
+    if not args or args[0] not in ("on", "off"):
+        print("usage: reserve_usage_credit.py login-source on|off")
+        return 2
+    config = load_json(CONFIG)
+    config["login_source"] = args[0] == "on"
+    save_json(CONFIG, config)
+    if args[0] == "off":  # forget the reading it produced
+        cache = load_cache()
+        for rec in cache.get("orgs", {}).values():
+            for key in ("pct", "resets_at", "label", "error", "fetched", "windows"):
+                rec.pop(key, None)
+        save_cache(cache)
+    print(f"Login source is now {args[0]}.")
+    return 0
+
+
+def cmd_set(args):
+    """Save a threshold or the credit allowance in config.json."""
+    usage = "usage: reserve_usage_credit.py set warn N | set stop N | set allowance N|off"
+    if len(args) != 2 or args[0] not in ("warn", "stop", "allowance"):
+        print(usage)
+        return 2
+    name, raw = args
+    config = load_json(CONFIG)
+    if name == "allowance":
+        value = None if raw.lower() == "off" else number(raw, 0, MAX_ALLOWANCE)
+        value = value + 0.0 if value is not None else None          # -0 is 0
+        if value is None and raw.lower() != "off":
+            print("The allowance must be a number of 0 or more, or \"off\".")
+            return 2
+    else:
+        value = number(raw, 1, 100)
+        warn = value if name == "warn" else number(config.get("warn"), 1, 100) or 90.0
+        stop = value if name == "stop" else number(config.get("stop"), 1, 100) or 97.0
+        if value is None or warn >= stop:
+            print(f"Not saved: both must be between 1 and 100, with wind-down below stop "
+                  f"(wind-down {warn if value is not None else raw}, stop {stop if value is not None else raw}).")
+            return 2
+    if value is None:
+        config.pop(name, None)
+    else:
+        config[name] = value
+    save_json(CONFIG, config)
+    if name == "allowance":
+        print("Credit allowance: " + ("no cap." if value is None else f"{amount(value)} per chat after \"continue anyway\"."))
+    else:
+        print(f"Saved: {'wind down' if name == 'warn' else 'block new work'} at {value:g}%.")
+    if os.environ.get("RESERVE_USAGE_CREDIT_" + name.upper()):
+        print(f"Note: RESERVE_USAGE_CREDIT_{name.upper()} is set in the environment and wins over the saved value.")
+    return 0
+
+
+def cmd_statusline_command():
+    import shutil
+    os.makedirs(STATE, exist_ok=True)
+    stable = os.path.join(STATE, "reserve_usage_credit.py")
+    if os.path.abspath(__file__) != os.path.abspath(stable):
+        shutil.copyfile(os.path.abspath(__file__), stable)
+    print(f'python3 "{stable}" statusline')
+    return 0
+
+
+def cli_main(argv):
+    cmd, args = argv[0], argv[1:]
+    if cmd == "status":
+        return cmd_status()
+    if cmd == "statusline":
+        return cmd_statusline(args)
+    if cmd == "check":
+        return cmd_check(args)
+    if cmd == "login-source":
+        return cmd_login_source(args)
+    if cmd == "set":
+        return cmd_set(args)
+    if cmd == "statusline-command":
+        return cmd_statusline_command()
+    print(__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1:
+        try:
+            sys.stdout.reconfigure(errors="replace")
+        except Exception:
+            pass
+        sys.exit(cli_main(sys.argv[1:]))
+    try:
+        hook_main()
+    except SystemExit:
+        raise
+    except Exception:
+        pass

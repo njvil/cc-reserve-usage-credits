@@ -1,0 +1,14 @@
+{
+  "name": "reserve-usage-credit-marketplace",
+  "description": "reserve-usage-credit for Claude Code plan limits",
+  "owner": {
+    "name": "njvil"
+  },
+  "plugins": [
+    {
+      "name": "reserve-usage-credit",
+      "source": "./plugins/reserve-usage-credit",
+      "description": "Keeps your usage credits for when you really need them: winds long-running sessions down before a plan limit is hit."
+    }
+  ]
+}

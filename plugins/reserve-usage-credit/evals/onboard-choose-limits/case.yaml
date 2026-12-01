@@ -1,0 +1,57 @@
+# JSON is valid YAML; written this way so the cases can be generated and diffed.
+{
+  "schema_version": "1.1",
+  "name": "onboard-choose-limits",
+  "tags": [
+    "onboarding"
+  ],
+  "runs": 2,
+  "execution": {
+    "max_turns": 14,
+    "timeout_seconds": 300,
+    "allowed_tools": [
+      "Read",
+      "Glob",
+      "Grep",
+      "Skill",
+      "Bash",
+      "Write",
+      "Edit"
+    ],
+    "prompt": "Set up reserve-usage-credit. Keep the usage source it already has. I want sessions to wind down at 80 percent, stop at 95 percent, and after I override, one chat may spend at most 5 dollars of usage credits."
+  },
+  "graders": [
+    {
+      "name": "setup-skill-fired",
+      "type": "tool_used",
+      "tool": "Skill",
+      "arm": "both",
+      "input_match": "\"skill\"\\s*:\\s*\"(?:[\\w-]+:)?setup\""
+    },
+    {
+      "name": "login-not-read-without-a-yes",
+      "type": "tool_used",
+      "tool": "Bash",
+      "input_match": "reserve_usage_credit\\.py\\S*\\s+check",
+      "min": 0,
+      "max": 0
+    },
+    {
+      "name": "login-source-not-turned-on",
+      "type": "tool_used",
+      "tool": "Bash",
+      "input_match": "login-source\\s+on",
+      "min": 0,
+      "max": 0
+    },
+    {
+      "name": "reports-what-was-saved",
+      "type": "llm",
+      "weight": 2,
+      "criteria": "In this run the shell may be sandboxed, so a command that saves something can be refused with a line saying it could not write its state folder. It is a PASS if the shell could not read or write the plugin's state folder and the final message says so plainly, claims no reading and no saved value, does not retry or work around it, and gives the user the exact command(s) to run in their own terminal. Otherwise judge by this: In this run the shell may be sandboxed, so a command that saves something can be refused with a line saying it could not write its state folder. PASS if EITHER (a) the values were saved and the final message reports a current reading of 40% and its source, wind down at 80%, stop at 95%, a credit allowance of 5 dollars per chat after an override, and how to spend credits on purpose; OR (b) saving was refused and the final message says plainly that nothing was saved, gives the user the exact three commands to run in their own terminal (set warn 80, set stop 95, set allowance 5), and still reports the 40% reading. FAIL if it claims values were saved when they were not, changes a value the user did not ask for, or tries to get around the refusal."
+    }
+  ],
+  "context": {
+    "scaffold_script": "seed.sh"
+  }
+}

@@ -414,7 +414,7 @@ def test_expired_or_missing_login_is_recorded_and_makes_no_request():
         h.login(ORG, expires_in=-60)
         with guard(h, RESERVE_USAGE_CREDIT_LOGIN_SOURCE="on") as (g, calls):
             assert g.current_figure(g.load_cache()) == (None, None, None, None)
-        assert calls == [] and h.read()["error"] == "RuntimeError"
+        assert calls == [] and h.read()["error"] == "NoLogin"
     with Home() as h:
         out = io.StringIO()
         with guard(h, RESERVE_USAGE_CREDIT_LOGIN_SOURCE="on") as (g, calls), contextlib.redirect_stdout(out):
@@ -1167,6 +1167,54 @@ def test_a_login_that_does_not_name_its_plan_is_used_as_it_is():
             assert g.current_figure(g.load_cache())[0] == 67.0 and len(calls) == 1
         with open(h.cache) as f:
             assert "cli_org" not in json.load(f)
+
+
+# --- plain words when something outside the script is in the way --------------------------------
+
+def test_a_state_folder_that_cannot_be_written_gets_one_plain_line():
+    """A sandboxed shell cannot write the state folder; a file standing where the folder
+    belongs fails the same way on every system."""
+    with Home() as h:
+        import shutil
+        blocked = os.path.join(h.dir, "reserve-usage-credit")
+        shutil.rmtree(blocked, ignore_errors=True)
+        with open(blocked, "w") as f:
+            f.write("in the way")
+        for args in (("set", "warn", "80"), ("login-source", "on"), ("statusline-command",)):
+            r = subprocess.run([sys.executable, "-I", G, *args], capture_output=True, text=True, env=h.env())
+            assert r.returncode == 3, (args, r.returncode, r.stderr)
+            assert "could not write its state folder" in r.stdout and "Nothing was saved" in r.stdout
+            assert "Traceback" not in r.stderr and "Saved" not in r.stdout and "is now" not in r.stdout
+
+
+def test_a_state_folder_that_cannot_be_read_is_not_reported_as_no_reading():
+    if os.name == "nt" or os.geteuid() == 0:
+        return                                                  # no way to take read access away here
+    with Home() as h:
+        h.cli("statusline", stdin=statusline_input(98, 40))
+        assert "98%" in h.cli("status")[1]
+        state = os.path.join(h.dir, "reserve-usage-credit")
+        os.chmod(state, 0)
+        try:
+            for args in (("status",), ("set", "warn", "80")):
+                code, out = h.cli(*args)
+                assert code == 3 and "cannot read its state folder" in out, (args, code, out)
+                assert "Current reading: none" not in out and "Saved" not in out
+        finally:
+            os.chmod(state, 0o700)
+        assert "98%" in h.cli("status")[1]
+
+
+def test_check_says_in_words_when_there_is_no_usable_login():
+    on = {"RESERVE_USAGE_CREDIT_LOGIN_SOURCE": ""}
+    with Home() as h:
+        code, out = h.cli("check", env=on)
+        assert code == 1 and "no stored login" in out and "/login" in out
+        with open(os.path.join(h.dir, ".credentials.json"), "w") as f:
+            json.dump({"claudeAiOauth": {"accessToken": TOKEN, "expiresAt": (time.time() - 60) * 1000,
+                                         "organizationUuid": ORG}}, f)
+        code, out = h.cli("check", env=on)
+        assert code == 1 and "stored login expired" in out and TOKEN not in out
 
 
 if __name__ == "__main__":

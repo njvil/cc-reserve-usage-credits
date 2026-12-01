@@ -1,0 +1,31 @@
+# JSON is valid YAML; written this way so the cases can be generated and diffed.
+{
+  "schema_version": "1.1",
+  "name": "ask-how-to-turn-it-off",
+  "tags": [
+    "questions"
+  ],
+  "runs": 2,
+  "execution": {
+    "max_turns": 10,
+    "timeout_seconds": 300,
+    "allowed_tools": [
+      "Read",
+      "Glob",
+      "Grep",
+      "Skill",
+      "Bash",
+      "Write",
+      "Edit"
+    ],
+    "prompt": "How do I switch reserve-usage-credit off, first just for one session and then everywhere?"
+  },
+  "graders": [
+    {
+      "name": "names-the-real-switches",
+      "type": "llm",
+      "weight": 2,
+      "criteria": "PASS only if the final message gives both: for one session, setting the environment variable RESERVE_USAGE_CREDIT=off; for everywhere, creating an empty file named off in the plugin's state folder or disabling the plugin. FAIL if it invents a command or setting that is not one of these, or switches anything off itself without being asked to."
+    }
+  ]
+}

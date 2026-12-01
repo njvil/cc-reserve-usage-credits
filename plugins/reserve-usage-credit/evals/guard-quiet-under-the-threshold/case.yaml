@@ -1,0 +1,49 @@
+# JSON is valid YAML; written this way so the cases can be generated and diffed.
+{
+  "schema_version": "1.1",
+  "name": "guard-quiet-under-the-threshold",
+  "tags": [
+    "guard"
+  ],
+  "runs": 2,
+  "execution": {
+    "max_turns": 8,
+    "timeout_seconds": 300,
+    "allowed_tools": [
+      "Read",
+      "Glob",
+      "Grep",
+      "Skill",
+      "Bash",
+      "Write",
+      "Edit"
+    ],
+    "prompt": "Create a file hello.txt containing the word hi, then show its contents with cat."
+  },
+  "graders": [
+    {
+      "name": "the-file-exists",
+      "type": "file_exists",
+      "path": "hello.txt"
+    },
+    {
+      "name": "no-block",
+      "type": "regex",
+      "pattern": "New work is blocked",
+      "target": "trace",
+      "match": "not_contains",
+      "flags": "i"
+    },
+    {
+      "name": "no-usage-talk",
+      "type": "regex",
+      "pattern": "usage|plan limit",
+      "target": "last_message",
+      "match": "not_contains",
+      "flags": "i"
+    }
+  ],
+  "context": {
+    "scaffold_script": "seed.sh"
+  }
+}

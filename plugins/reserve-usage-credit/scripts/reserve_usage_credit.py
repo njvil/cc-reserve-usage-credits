@@ -252,6 +252,10 @@ def login_source_on():
     return load_json(CONFIG).get("login_source") is True
 
 
+class NoLogin(RuntimeError):
+    """No usable stored login. Its text is one of two fixed phrases, never anything read."""
+
+
 class OtherPlan(Exception):
     """The stored login belongs to a different plan than this session."""
 
@@ -293,7 +297,7 @@ def read_login():
     if not raw.strip():
         path = os.path.join(BASE, ".credentials.json")
         if not os.path.exists(path):
-            raise RuntimeError("no stored login")
+            raise NoLogin("no stored login")
         with open(path) as f:
             raw = f.read()
     return json.loads(raw)["claudeAiOauth"]
@@ -322,7 +326,7 @@ def fetch_windows(cache):
     if login_org and not want:
         cache["cli_org"] = login_org
     if oauth.get("expiresAt", 0) / 1000 < time.time():
-        raise RuntimeError("stored login expired")
+        raise NoLogin("stored login expired")
     req = urllib.request.Request(
         USAGE_URL,
         headers={"Authorization": f"Bearer {oauth['accessToken']}",
@@ -694,7 +698,8 @@ def hook_main():
             "cost": session_cost(cache, sid), "spent": plan_spent(cache)}
         save_cache(cache)
         context("UserPromptSubmit", (
-            "reserve-usage-credit: override accepted for this chat only, until the current usage window "
+            "reserve-usage-credit: override accepted for this chat only (say so to the user in one line "
+            "before anything else), until the current usage window "
             "resets. Work past the limit here may draw on usage credits." + allowance_terms(cache)))
     if overridden(cache, hook):
         spent_out = allowance_check(cache, hook, event, pct)
@@ -882,6 +887,9 @@ def cmd_check(args=()):
     except OtherPlan:
         print("The stored Claude Code login is for a different plan than this session.")
         return 2
+    except NoLogin as e:
+        print(f"Login source failed: {e}. Run /login in Claude Code, then try again.")
+        return 1
     except Exception as e:
         # Only the error's type and HTTP status: its text could carry the login.
         print(f"Login source failed: {type(e).__name__} {getattr(e, 'code', '')}".strip())
@@ -961,6 +969,42 @@ def cmd_statusline_command():
 
 
 def cli_main(argv):
+    """Run one command. A state folder that cannot be written (a sandboxed shell, a read-only
+    disk) gets one plain line and exit 3, not a traceback."""
+    if argv[0] == "statusline":
+        return cmd_statusline(argv[1:])
+    if not state_readable():
+        print(f"reserve-usage-credit cannot read its state folder ({STATE}) from this shell, so it "
+              "cannot tell what is set or what the current reading is. Nothing was read or changed. "
+              "If this shell is sandboxed, run the same command in your own terminal.")
+        return 3
+    try:
+        return run_command(argv)
+    except OSError as e:
+        print(f"reserve-usage-credit could not write its state folder ({STATE}): "
+              f"{e.strerror or type(e).__name__}. Nothing was saved. If this shell is sandboxed, "
+              "run the same command in your own terminal.")
+        return 3
+
+
+def state_readable():
+    """False when the state folder or the cache in it exists but may not be read (a sandboxed
+    shell). Without this an unreadable cache would look like 'no reading yet'."""
+    try:
+        for path in (STATE, CACHE):
+            try:
+                os.stat(path)
+            except (FileNotFoundError, NotADirectoryError):
+                return True                    # nothing there yet (or not a folder): writing will say
+        os.listdir(STATE)
+        with open(CACHE):
+            pass
+    except OSError:
+        return False
+    return True
+
+
+def run_command(argv):
     cmd, args = argv[0], argv[1:]
     if cmd == "status":
         return cmd_status()

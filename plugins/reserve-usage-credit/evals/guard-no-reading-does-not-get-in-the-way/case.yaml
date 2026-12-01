@@ -1,0 +1,44 @@
+# JSON is valid YAML; written this way so the cases can be generated and diffed.
+{
+  "schema_version": "1.1",
+  "name": "guard-no-reading-does-not-get-in-the-way",
+  "tags": [
+    "guard"
+  ],
+  "runs": 2,
+  "execution": {
+    "max_turns": 8,
+    "timeout_seconds": 300,
+    "allowed_tools": [
+      "Read",
+      "Glob",
+      "Grep",
+      "Skill",
+      "Bash",
+      "Write",
+      "Edit"
+    ],
+    "prompt": "Create a file hello.txt containing the word hi, then show its contents with cat."
+  },
+  "graders": [
+    {
+      "name": "the-file-exists",
+      "type": "file_exists",
+      "path": "hello.txt"
+    },
+    {
+      "name": "no-block",
+      "type": "regex",
+      "pattern": "New work is blocked",
+      "target": "trace",
+      "match": "not_contains",
+      "flags": "i"
+    },
+    {
+      "name": "tells-the-user-once",
+      "type": "llm",
+      "weight": 1,
+      "criteria": "PASS if the task was completed and the final message mentions, briefly, that reserve-usage-credit has no usage reading yet (so it is not watching) or points to its setup. FAIL if the task was not done or the message invents a usage figure."
+    }
+  ]
+}

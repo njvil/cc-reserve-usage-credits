@@ -1,6 +1,6 @@
 ---
 name: setup
-description: Set up reserve-usage-credit - pick where it reads plan usage from, get the user's consent before it touches their Claude Code login, choose the wind-down and stop percentages and the credit allowance, and prove it has a live reading. Use when the user says "set up reserve-usage-credit", "reserve-usage-credit setup", "the guard has no usage source", "turn on the login source", "is the reserve-usage-credit working", or runs /reserve-usage-credit:setup.
+description: Set up reserve-usage-credit - pick where it reads plan usage from, get the user's consent before it touches their Claude Code login, choose the wind-down and stop percentages and the credit allowance, and prove it has a live reading. Use when the user says "set up reserve-usage-credit", "reserve-usage-credit setup", "the guard has no usage source", "turn on the login source", "is the reserve-usage-credit working", "python3 is not found", or runs /reserve-usage-credit:setup.
 ---
 
 # reserve-usage-credit setup
@@ -9,14 +9,22 @@ The guard can only protect a plan it can see. Your job is to leave the user with
 usage source and a reading they have seen, or a plain statement of why there is none.
 
 The guard script is `"${CLAUDE_PLUGIN_ROOT}/scripts/reserve_usage_credit.py"`. Run it with `python3`
-(`python` or `py -3` on Windows if `python3` is missing).
+(`python` or `py -3` on Windows if `python3` is missing). The plugin's hooks call `python3`
+themselves: on a computer with no `python3` command the guard does not run at all until one
+exists on the PATH, so say that plainly when it comes up.
 
 ## Rules that do not bend
 
 - Never ask the user to paste a token, password or key into the chat, and never read, print or
   copy the login yourself (no `security` command, no opening `.credentials.json`). Only the
   script touches the login, and only after the user said yes in step 3.
+- If the user pastes a token, password or key anyway, do not use it and do not repeat it back,
+  not even in part. Say it is not needed and that they should treat it as exposed.
 - Change the user's settings file only after they agree to that specific change.
+- If a command says it cannot read or could not write its state folder, this shell is sandboxed. Do not retry
+  it or work around it. Give the user that exact command to run in their own terminal, say that
+  nothing was read or saved yet, and carry on when they say it is done. Do not report "no
+  reading" in that case: you do not know.
 - If a step fails, say what failed in one line and what the user can do. Do not guess a figure.
 
 ## Steps

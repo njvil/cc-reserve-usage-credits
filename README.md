@@ -16,7 +16,7 @@ reset.
 | Below 90% | Nothing. The guard stays silent. |
 | 90% and above | Claude is told to finish the step it is on, run the checks that settle the work already done, save state and report. |
 | 97% and above | New tool calls are blocked and the turn ends. Saving state (Write, Edit, a one-line `git add` or `git commit`) is still allowed. The message says when the window resets. |
-| You type `continue anyway` | The guard lifts for that one chat until the window resets. This is how you spend credits on purpose. The phrase has to be your whole message, so quoted text never triggers it. |
+| You type `/reserve-usage-credit:override` or `continue anyway` | The guard lifts for that one chat until the window resets, and Claude Code shows a line confirming it. This is how you spend credits on purpose. Either one has to be your whole message, so quoted text never triggers it, and Claude cannot run the command for you. |
 | The chat spends its credit allowance | If you set one, new work is blocked again once that chat has spent that much in usage credits. Typing `continue anyway` again allows the same amount again. |
 
 It watches every plan window (5-hour and each weekly one) and acts on the fullest. A reading is

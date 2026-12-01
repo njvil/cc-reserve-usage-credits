@@ -1,0 +1,23 @@
+---
+name: override
+description: Lift reserve-usage-credit for this chat only, so work can continue past the plan limit and may be paid from usage credits. Only the user can start this, by typing /reserve-usage-credit:override.
+disable-model-invocation: true
+---
+
+# reserve-usage-credit override
+
+The user typed this command to keep working in this chat past the usage limit, knowing the work
+may be paid from usage credits. The guard's hook reads the typed command and records the
+override itself; nothing you run grants it, and you must not try to grant it another way.
+
+1. Look for a note in this turn that starts "reserve-usage-credit: override accepted".
+   - If it is there, begin your reply with one line: the override is accepted for this chat only,
+     until the current usage window resets, and work may now use usage credits. If the note names
+     a credit allowance, say the amount.
+   - If it is not there, say plainly that nothing was lifted, and why if you can tell (the guard
+     is switched off, or the command was not the whole message). Do not claim an override.
+2. Then carry on with what the user was doing before the guard stopped the chat. If it is not
+   clear what that was, ask.
+
+Other chats stay guarded. To cap what one chat may spend after an override, the user can run
+`/reserve-usage-credit:setup` and set a credit allowance.

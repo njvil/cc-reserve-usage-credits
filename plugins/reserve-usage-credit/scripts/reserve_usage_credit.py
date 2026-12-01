@@ -80,7 +80,8 @@ RESET_TIP = (" If this plan was given a free limit reset, using it refills the l
 # The phrase must be the whole message (a leading "ok," or "yes" is fine), so text that merely
 # quotes it, such as a pasted log or another agent's report, never lifts the guard.
 OVERRIDE_PHRASE = re.compile(
-    r"\s*(?:(?:ok|okay|yes|please)[,.!]?\s+)*(?:continue anyway|override (?:the )?guard)[.!]?\s*", re.I)
+    r"\s*(?:(?:ok|okay|yes|please)[,.!]?\s+)*(?:continue anyway|override (?:the )?guard)[.!]?\s*"
+    r"|\s*/reserve-usage-credit:override\s*", re.I)
 OVERRIDE_MAX_SECS = 8 * 86400  # an override never outlives a weekly window
 SAVE_STATE_TOOLS = {"Write", "Edit", "NotebookEdit"}
 # One plain git command: no second command, substitution, redirect or --output.
@@ -697,10 +698,15 @@ def hook_main():
             "until": min(reset_ts(resets) or time.time() + 5 * 3600, time.time() + OVERRIDE_MAX_SECS),
             "cost": session_cost(cache, sid), "spent": plan_spent(cache)}
         save_cache(cache)
-        context("UserPromptSubmit", (
-            "reserve-usage-credit: override accepted for this chat only (say so to the user in one line "
-            "before anything else), until the current usage window "
-            "resets. Work past the limit here may draw on usage credits." + allowance_terms(cache)))
+        accepted = ("reserve-usage-credit: override accepted for this chat only, until the current "
+                    "usage window resets. Work past the limit here may draw on usage credits."
+                    + allowance_terms(cache))
+        # systemMessage is shown to the person by Claude Code itself, so the confirmation does not
+        # depend on the model repeating it; the note still tells the model what changed.
+        emit({"systemMessage": accepted,
+              "hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": (
+                  accepted + " Your reply must begin with one line telling the user the override "
+                  "was accepted and that work may now use usage credits; then carry on.")}})
     if overridden(cache, hook):
         spent_out = allowance_check(cache, hook, event, pct)
         if not spent_out:
@@ -722,7 +728,8 @@ def hook_main():
         msg = (f"reserve-usage-credit: {name} at {pct:.0f}%{when}. New work is blocked so this "
                "session does not run past the limit and into usage credits. Saving state "
                "(Write, Edit, a one-line git add or commit) is still allowed; do that if needed, report, and "
-               f"stop.{come_back(resets)} To override in this chat only, type \"continue anyway\"."
+               f"stop.{come_back(resets)} To override in this chat only, type \"continue anyway\" or "
+               "/reserve-usage-credit:override."
                + RESET_TIP)
         emit({
             "continue": False,
@@ -747,7 +754,7 @@ def hook_main():
             f"reserve-usage-credit: {name} at {pct:.0f}%{when}; new work is blocked. Do not start "
             "new work. Saving state (Write, Edit, git add/commit) is still allowed if something is "
             f"unsaved. Answer briefly, and tell the user:{come_back(resets)} To override in this "
-            "chat only, they can type \"continue anyway\"." + RESET_TIP))
+            "chat only, they can type \"continue anyway\" or /reserve-usage-credit:override." + RESET_TIP))
 
 
 def amount(value, currency=None):
@@ -786,7 +793,7 @@ def allowance_check(cache, hook, event, pct):
                 f"{amount(allowance)}, measured as {basis}). New work is blocked. Saving state "
                 "(Write, Edit, a one-line git add or commit) is still allowed; do that if needed, "
                 "report, and stop. To allow the same amount again in this chat, the user can type "
-                "\"continue anyway\".")
+                "\"continue anyway\" or /reserve-usage-credit:override.")
     if event == "PostToolUse" and used > 0 and used >= allowance * ALLOWANCE_NEAR and not entry.get("told"):
         entry["told"] = True
         save_cache(cache)

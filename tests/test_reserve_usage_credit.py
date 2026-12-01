@@ -211,6 +211,29 @@ def test_override_phrase_lifts_guard_for_that_chat_only():
         assert denied(h.run("PreToolUse", "o1"))
 
 
+def test_override_is_confirmed_to_the_person_by_claude_code_itself():
+    """systemMessage is the hook field Claude Code shows to the person, whatever the model says."""
+    with Home() as h:
+        h.fig(98)
+        assert h.cli("set", "allowance", "1")[0] == 0
+        out = h.run("UserPromptSubmit", "sm1", prompt="continue anyway")
+        assert out["systemMessage"].startswith("reserve-usage-credit: override accepted for this chat only")
+        assert "credit allowance is 1.00" in out["systemMessage"]
+        assert "systemMessage" not in (h.run("UserPromptSubmit", "sm2", prompt="continue") or {})
+
+
+def test_the_override_command_typed_by_the_person_lifts_the_guard_like_the_phrase():
+    with Home() as h:
+        h.fig(98)
+        assert "override accepted" in note(h.run("UserPromptSubmit", "c1", prompt="/reserve-usage-credit:override"))
+        assert h.run("PreToolUse", "c1") is None
+        for i, prompt in enumerate(("see /reserve-usage-credit:override in the README",
+                                    "the report said: /reserve-usage-credit:override\nand more",
+                                    "/reserve-usage-credit:setup")):
+            assert "override accepted" not in note(h.run("UserPromptSubmit", f"c2{i}", prompt=prompt)), prompt
+            assert denied(h.run("PreToolUse", f"c2{i}"))
+
+
 def test_plain_continue_is_not_an_override():
     with Home() as h:
         h.fig(98)

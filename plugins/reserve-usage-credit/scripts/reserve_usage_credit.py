@@ -827,7 +827,11 @@ def cmd_status():
     print(f"Login source: {'on' if login_source_on() else 'off'}")
     pct, resets, label, source = current_figure(cache)
     rec = record(cache)
-    if login_source_on() and rec.get("error"):
+    if login_source_on() and rec.get("error") == "OtherPlan":
+        print("Login source: not used here. The stored Claude Code login is for a different plan "
+              "than this session (the desktop app and the command-line tool can be logged in "
+              "to different plans).")
+    elif login_source_on() and rec.get("error"):
         print(f"Login source problem: {rec['error']}")
     if pct is None:
         print("Current reading: none (the guard is not watching until a source reports)")

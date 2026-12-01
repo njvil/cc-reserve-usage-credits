@@ -10,10 +10,18 @@ jobs:
         exclude:
           - os: macos-latest
             python: "3.8"
+          - os: ubuntu-latest   # no Python 3.8 build for the newest Ubuntu image; see linux-python-3-8
+            python: "3.8"
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
+      - run: python tests/test_reserve_usage_credit.py
+  linux-python-3-8:
+    runs-on: ubuntu-latest
+    container: python:3.8-slim
+    steps:
+      - uses: actions/checkout@v4
       - run: python tests/test_reserve_usage_credit.py

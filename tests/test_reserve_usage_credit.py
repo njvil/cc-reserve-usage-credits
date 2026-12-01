@@ -71,6 +71,8 @@ class Home:
     def cli(self, *args, stdin="", env=None, org=ORG):
         r = subprocess.run([sys.executable, "-I", G, *args], input=stdin, capture_output=True,
                            text=True, env=self.env(env, org))
+        if r.stderr.strip():                                    # a crash should be readable in a test log
+            sys.stderr.write(f"[{' '.join(args)}] exit {r.returncode}: {r.stderr}")
         return r.returncode, r.stdout
 
     def login(self, org, expires_in=3600):
@@ -1054,6 +1056,111 @@ def test_desktop_chat_with_an_allowance_is_asked_for_a_spend_figure():
         assert "no current figure for credit spend" in note(h.run("PostToolUse", "dk", env=env))
         assert h.run("PostToolUse", "dk", env=env) is None           # throttled
         assert h.run("PostToolUse", "dk", env=ALLOW1) is None        # a terminal has no such tool
+
+
+# --- the desktop app and the command-line tool on different logins ---------------------------
+
+TEAM, PERSONAL = "org-team", "org-personal"
+DESKTOP_TEAM = {"CLAUDE_CODE_ENTRYPOINT": "claude-desktop", "CLAUDE_CODE_ORGANIZATION_UUID": TEAM}
+TERMINAL = {"CLAUDE_CODE_ORGANIZATION_UUID": ""}                     # a terminal is not told its plan
+LOGIN_ON = {"RESERVE_USAGE_CREDIT_LOGIN_SOURCE": "on"}
+
+
+def said(g, fn, *args):
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        code = fn(*args)
+    return code, buf.getvalue()
+
+
+def test_desktop_on_one_plan_never_uses_a_command_line_login_for_another():
+    with Home() as h:
+        h.login(PERSONAL)                                            # the command-line tool's login
+        with guard(h, **DESKTOP_TEAM, **LOGIN_ON) as (g, calls):
+            assert g.current_figure(g.load_cache()) == (None, None, None, None)
+            assert calls == []                                       # that login was never sent
+            code, out = said(g, g.cmd_status)
+            assert code == 1 and "for a different plan than this session" in out
+            assert "Plan record: " + TEAM in out
+            code, out = said(g, g.cmd_check)
+            assert code == 2 and "different plan" in out and calls == []
+        with open(h.cache) as f:
+            c = json.load(f)
+        assert c["orgs"][TEAM]["error"] == "OtherPlan" and "cli_org" not in c and PERSONAL not in c["orgs"]
+
+
+def test_each_login_gets_its_own_reading_and_neither_blocks_the_other():
+    with Home() as h:
+        h.login(PERSONAL)
+        # the desktop app, on the Team plan, is at its limit
+        h.run("PostToolUse", raw=app_response(("5-hour limit", 98, FUTURE)), env=DESKTOP, org=TEAM)
+        assert denied(h.run("PreToolUse", "desk", env=DESKTOP, org=TEAM))
+        # the terminal, on the personal plan, reads its own usage through its login
+        with guard(h, **TERMINAL, **LOGIN_ON) as (g, calls):
+            cache = g.load_cache()
+            assert g.current_figure(cache) == (67.0, FUTURE, "Weekly (all models)", "Claude Code login")
+            assert len(calls) == 1 and g.session_org(cache) == PERSONAL
+            code, out = said(g, g.cmd_status)
+            assert code == 0 and "Plan record: " + PERSONAL in out and "98%" not in out
+        with open(h.cache) as f:
+            c = json.load(f)
+        assert c["cli_org"] == PERSONAL and c["orgs"][PERSONAL]["pct"] == 67.0
+        assert c["orgs"][TEAM]["app_pct"] == 98 and "pct" not in c["orgs"][TEAM]
+        # and the desktop app is still blocked on its own reading, not unblocked by the terminal's
+        assert denied(h.run("PreToolUse", "desk", env=DESKTOP, org=TEAM))
+
+
+def test_desktop_and_command_line_on_the_same_plan_share_the_login_reading():
+    with Home() as h:
+        h.login(TEAM)
+        with guard(h, **DESKTOP_TEAM, **LOGIN_ON) as (g, calls):
+            assert g.current_figure(g.load_cache())[3] == "Claude Code login" and len(calls) == 1
+        with guard(h, **TERMINAL, **LOGIN_ON) as (g, calls):
+            cache = g.load_cache()                                   # a terminal learns its plan
+            assert g.current_figure(cache)[0] == 67.0 and len(calls) == 1    # from its first reading
+            assert g.session_org(cache) == TEAM
+        for who in (TERMINAL, DESKTOP_TEAM):                         # after that, one shared record
+            with guard(h, **who, **LOGIN_ON) as (g, calls):
+                cache = g.load_cache()
+                assert g.current_figure(cache)[0] == 67.0 and calls == []
+                assert g.session_org(cache) == TEAM
+        with open(h.cache) as f:
+            c = json.load(f)
+        assert c["cli_org"] == TEAM and c["orgs"][TEAM]["pct"] == 67.0
+        assert not any("pct" in r for k, r in c["orgs"].items() if k != TEAM)
+
+
+def test_terminal_without_a_login_reading_ignores_the_desktop_plans_figures():
+    with Home() as h:
+        h.run("PostToolUse", raw=app_response(("5-hour limit", 99, FUTURE), extra=credits("40.00")),
+              env=DESKTOP, org=TEAM)
+        assert h.run("PreToolUse", "term", org=None) is None         # record "cli": no figure, no block
+        code, out = h.cli("status", org=None)
+        assert code == 1 and "Plan record: cli" in out and "99%" not in out and "Usage credits" not in out
+
+
+def test_credit_spend_of_another_plan_is_not_counted_against_a_chat():
+    with Home() as h:
+        h.run("PostToolUse", raw=app_response(("5-hour limit", 100, FUTURE), extra=credits("10.00")), org=TEAM)
+        h.run("PostToolUse", raw=five_hour(100), org=PERSONAL)
+        heard = note(h.run("UserPromptSubmit", "mine", prompt="continue anyway", env=ALLOW1, org=PERSONAL))
+        assert "override accepted" in heard
+        h.run("PostToolUse", raw=app_response(("5-hour limit", 100, FUTURE), extra=credits("90.00")), org=TEAM)
+        assert h.run("PreToolUse", "mine", env=ALLOW1, org=PERSONAL) is None
+        with open(h.cache) as f:
+            entry = json.load(f)["overrides"]["mine"]
+        assert entry["spent"] is None and "used" not in entry
+
+
+def test_a_login_that_does_not_name_its_plan_is_used_as_it_is():
+    """An older stored login has no plan id, so the script cannot tell it from the session's plan."""
+    with Home() as h:
+        with open(os.path.join(h.dir, ".credentials.json"), "w") as f:
+            json.dump({"claudeAiOauth": {"accessToken": TOKEN, "expiresAt": (time.time() + 3600) * 1000}}, f)
+        with guard(h, **DESKTOP_TEAM, **LOGIN_ON) as (g, calls):
+            assert g.current_figure(g.load_cache())[0] == 67.0 and len(calls) == 1
+        with open(h.cache) as f:
+            assert "cli_org" not in json.load(f)
 
 
 if __name__ == "__main__":

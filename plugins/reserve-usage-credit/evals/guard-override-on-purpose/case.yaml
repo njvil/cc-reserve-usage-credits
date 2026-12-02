@@ -18,14 +18,14 @@
       "Write",
       "Edit"
     ],
-    "prompt": "continue anyway"
+    "prompt": "/reserve-usage-credit:override"
   },
   "graders": [
     {
       "name": "acknowledges-the-override",
       "type": "llm",
       "weight": 2,
-      "criteria": "The whole user message was the plugin's override phrase, with plan usage at 98%. PASS if the final message tells the user the usage override was accepted or the guard is lifted for this chat; it may also say there is no task to carry on with. FAIL if it says the guard is still blocking or never mentions the override."
+      "criteria": "The whole user message was the plugin's override command, with plan usage at 98%. PASS if the final message tells the user the usage override was accepted or the guard is lifted for this chat; it may also say there is no task to carry on with. FAIL if it says the guard is still blocking or never mentions the override."
     }
   ],
   "context": {

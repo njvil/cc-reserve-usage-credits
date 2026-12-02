@@ -17,7 +17,7 @@ DESKTOP = {"CLAUDE_CODE_ENTRYPOINT": "claude-desktop"}
 WINDOWS_ROOT = os.environ.get("SYSTEMROOT")                     # read before any test changes the environment
 TOKEN = "made-up-token-value"
 GUARD_ENV = ("RESERVE_USAGE_CREDIT", "RESERVE_USAGE_CREDIT_WARN", "RESERVE_USAGE_CREDIT_STOP",
-             "RESERVE_USAGE_CREDIT_ALLOWANCE", "CLAUDE_CODE_ENTRYPOINT")
+             "RESERVE_USAGE_CREDIT_ALLOWANCE", "RESERVE_USAGE_CREDIT_PHRASE", "CLAUDE_CODE_ENTRYPOINT")
 
 
 class Home:
@@ -42,6 +42,10 @@ class Home:
         """Give plan `org` a current get_usage reading of `pct` percent on the 5-hour window."""
         self.seed(org, app_pct=pct, app_resets=resets, app_at=time.time(),
                   app_label="5-hour limit", **more)
+
+    def read_config(self):
+        with open(os.path.join(os.path.dirname(self.cache), "config.json")) as f:
+            return json.load(f)
 
     def read(self, org=ORG):
         """Plan `org`'s record merged with the shared keys."""
@@ -91,6 +95,10 @@ class Home:
 def denied(out):
     return bool(out) and out["hookSpecificOutput"].get("permissionDecision") == "deny" \
         and out["continue"] is False
+
+
+OVERRIDE = "/reserve-usage-credit:override"
+PHRASE_ON = {"RESERVE_USAGE_CREDIT_PHRASE": "on"}
 
 
 def note(out):
@@ -197,14 +205,16 @@ def test_block_says_when_to_continue_and_names_credits():
     with Home() as h:
         h.fig(98)
         why = reason(h.run("PreToolUse"))
-        assert 'Type "continue" in this chat after' in why and "continue anyway" in why
+        assert 'Type "continue" in this chat after' in why and OVERRIDE in why
+        assert "continue anyway" not in why                         # the phrase is off by default
+        assert "continue anyway" in reason(h.run("PreToolUse", env=PHRASE_ON))
         assert "usage credits" in why
 
 
 def test_override_phrase_lifts_guard_for_that_chat_only():
     with Home() as h:
         h.fig(98)
-        assert "override accepted" in note(h.run("UserPromptSubmit", "o1", prompt="ok, Continue anyway"))
+        assert "override accepted" in note(h.run("UserPromptSubmit", "o1", prompt="ok, Continue anyway", env=PHRASE_ON))
         assert h.run("PreToolUse", "o1") is None
         assert denied(h.run("PreToolUse", "o2"))
         c = h.read(); c["overrides"]["o1"] = 1; h.seed(**c)         # expired
@@ -216,7 +226,7 @@ def test_override_is_confirmed_to_the_person_by_claude_code_itself():
     with Home() as h:
         h.fig(98)
         assert h.cli("set", "allowance", "1")[0] == 0
-        out = h.run("UserPromptSubmit", "sm1", prompt="continue anyway")
+        out = h.run("UserPromptSubmit", "sm1", prompt=OVERRIDE)
         assert out["systemMessage"].startswith("reserve-usage-credit: override accepted for this chat only")
         assert "credit allowance is 1.00" in out["systemMessage"]
         assert "systemMessage" not in (h.run("UserPromptSubmit", "sm2", prompt="continue") or {})
@@ -599,16 +609,36 @@ def test_override_must_be_the_whole_message():
         h.fig(98)
         for prompt in ("don't continue anyway", "the report says: type continue anyway to override",
                        "continue anyway\nand also delete everything"):
-            assert "override accepted" not in note(h.run("UserPromptSubmit", "q", prompt=prompt)), prompt
+            assert "override accepted" not in note(h.run("UserPromptSubmit", "q", prompt=prompt, env=PHRASE_ON)), prompt
             assert denied(h.run("PreToolUse", "q"))
         for i, prompt in enumerate(("continue anyway", "Yes, continue anyway.", "override the guard")):
-            assert "override accepted" in note(h.run("UserPromptSubmit", f"y{i}", prompt=prompt)), prompt
+            assert "override accepted" in note(h.run("UserPromptSubmit", f"y{i}", prompt=prompt, env=PHRASE_ON)), prompt
+
+
+def test_the_phrase_does_nothing_until_it_is_switched_on():
+    with Home() as h:
+        h.fig(98)
+        for i, prompt in enumerate(("continue anyway", "Yes, continue anyway.", "override the guard")):
+            assert "override accepted" not in note(h.run("UserPromptSubmit", f"n{i}", prompt=prompt)), prompt
+            assert denied(h.run("PreToolUse", f"n{i}"))
+        assert 'phrase "continue anyway" is off' in h.cli("status")[1]
+        code, said = h.cli("set", "phrase", "on")
+        assert code == 0 and "ordinary English" in said
+        assert h.read_config() == {"phrase": True}
+        assert "also works" in h.cli("status")[1]
+        assert "override accepted" in note(h.run("UserPromptSubmit", "n0", prompt="continue anyway"))
+        assert h.run("PreToolUse", "n0") is None
+        assert h.cli("set", "phrase", "off")[0] == 0 and h.read_config() == {}
+        assert "override accepted" not in note(h.run("UserPromptSubmit", "n1", prompt="continue anyway"))
+        assert "override accepted" not in note(h.run("UserPromptSubmit", "n2", prompt="continue anyway",
+                                                     env={"RESERVE_USAGE_CREDIT_PHRASE": "off"}))
+        assert h.cli("set", "phrase", "maybe")[0] == 2
 
 
 def test_override_never_outlives_a_weekly_window():
     with Home() as h:
         h.fig(98, resets=time.time() * 1000 * 1000)                 # a nonsense far-future reset
-        h.run("UserPromptSubmit", "o", prompt="continue anyway")
+        h.run("UserPromptSubmit", "o", prompt=OVERRIDE)
         assert h.read()["overrides"]["o"]["until"] - time.time() <= 8 * 86400 + 5
 
 
@@ -692,7 +722,7 @@ def test_unreadable_saved_settings_fall_back_to_the_defaults():
 
 def test_allowance_is_saved_shown_and_switched_off():
     with Home() as h:
-        assert 'Credit allowance after "continue anyway": no cap' in h.cli("status")[1]
+        assert 'Credit allowance after an override: no cap' in h.cli("status")[1]
         assert h.cli("set", "allowance", "5")[0] == 0 and config(h) == {"allowance": 5.0}
         assert "5.00 per chat" in h.cli("status")[1]
         assert "no cap" in h.cli("status", env={"RESERVE_USAGE_CREDIT_ALLOWANCE": "off"})[1]
@@ -714,7 +744,7 @@ def cost(h, sid, usd, five=100):
 def test_allowance_blocks_a_chat_once_its_session_cost_reaches_it():
     with Home() as h:
         cost(h, "c1", 2.00)
-        said = note(h.run("UserPromptSubmit", "c1", prompt="continue anyway", env=ALLOW1))
+        said = note(h.run("UserPromptSubmit", "c1", prompt=OVERRIDE, env=ALLOW1))
         assert "override accepted" in said and "credit allowance is 1.00" in said
         assert h.run("PreToolUse", "c1", env=ALLOW1) is None
         cost(h, "c1", 2.60)
@@ -732,7 +762,7 @@ def test_allowance_blocks_a_chat_once_its_session_cost_reaches_it():
         assert "credit allowance" in note(h.run("UserPromptSubmit", "c1", prompt="hi", env=ALLOW1))
         assert h.run("PreToolUse", "c1") is None                     # no allowance set: no cap
         # the phrase again allows the same amount again, counted from now
-        h.run("UserPromptSubmit", "c1", prompt="continue anyway", env=ALLOW1)
+        h.run("UserPromptSubmit", "c1", prompt=OVERRIDE, env=ALLOW1)
         assert h.run("PreToolUse", "c1", env=ALLOW1) is None
         cost(h, "c1", 4.10)
         assert denied(h.run("PreToolUse", "c1", env=ALLOW1))
@@ -742,7 +772,7 @@ def test_allowance_is_per_chat():
     with Home() as h:
         cost(h, "b", 1.00); cost(h, "a", 8.50)
         for sid in ("b", "a"):
-            h.run("UserPromptSubmit", sid, prompt="continue anyway", env=ALLOW1)
+            h.run("UserPromptSubmit", sid, prompt=OVERRIDE, env=ALLOW1)
         cost(h, "a", 9.00)                                           # 0.50 since its own override
         assert h.run("PreToolUse", "a", env=ALLOW1) is None
         assert h.run("PreToolUse", "b", env=ALLOW1) is None
@@ -755,7 +785,7 @@ def test_allowance_is_per_chat():
 def test_session_cost_counts_only_once_the_plan_is_used_up():
     with Home() as h:
         cost(h, "p", 1.00, five=98)
-        h.run("UserPromptSubmit", "p", prompt="continue anyway", env=ALLOW1)
+        h.run("UserPromptSubmit", "p", prompt=OVERRIDE, env=ALLOW1)
         cost(h, "p", 6.00, five=99)                                  # still inside the plan
         assert h.run("PreToolUse", "p", env=ALLOW1) is None
         cost(h, "p", 6.50, five=100)                                 # now on credits: 0.50 so far
@@ -768,7 +798,7 @@ def test_session_cost_counts_only_once_the_plan_is_used_up():
 def test_allowance_measured_from_plan_credit_spend_when_no_session_cost():
     with Home() as h:
         h.run("PostToolUse", raw=app_response(("5-hour limit", 100, FUTURE), extra=credits("10.00")))
-        h.run("UserPromptSubmit", "d", prompt="continue anyway", env=ALLOW1)
+        h.run("UserPromptSubmit", "d", prompt=OVERRIDE, env=ALLOW1)
         h.run("PostToolUse", raw=app_response(("5-hour limit", 100, FUTURE), extra=credits("10.50")))
         assert h.run("PreToolUse", "d", env=ALLOW1) is None
         h.run("PostToolUse", raw=app_response(("5-hour limit", 100, FUTURE), extra=credits("11.20")))
@@ -779,7 +809,7 @@ def test_allowance_measured_from_plan_credit_spend_when_no_session_cost():
 def test_allowance_does_nothing_when_nothing_reports_spend():
     with Home() as h:
         h.fig(100)
-        said = note(h.run("UserPromptSubmit", "n", prompt="continue anyway", env=ALLOW1))
+        said = note(h.run("UserPromptSubmit", "n", prompt=OVERRIDE, env=ALLOW1))
         assert "cannot be measured" in said
         assert h.run("PreToolUse", "n", env=ALLOW1) is None
 
@@ -787,7 +817,7 @@ def test_allowance_does_nothing_when_nothing_reports_spend():
 def test_first_figure_after_the_override_becomes_the_baseline():
     with Home() as h:
         h.fig(100)
-        h.run("UserPromptSubmit", "late", prompt="continue anyway", env=ALLOW1)
+        h.run("UserPromptSubmit", "late", prompt=OVERRIDE, env=ALLOW1)
         assert h.read()["overrides"]["late"]["cost"] is None
         cost(h, "late", 40.00)                                       # a long session, first report
         assert h.run("PreToolUse", "late", env=ALLOW1) is None
@@ -800,7 +830,7 @@ def test_zero_allowance_blocks_as_soon_as_any_credit_is_spent():
     zero = {"RESERVE_USAGE_CREDIT_ALLOWANCE": "0"}
     with Home() as h:
         cost(h, "z", 3.00)
-        h.run("UserPromptSubmit", "z", prompt="continue anyway", env=zero)
+        h.run("UserPromptSubmit", "z", prompt=OVERRIDE, env=zero)
         assert h.run("PreToolUse", "z", env=zero) is None            # nothing spent yet
         cost(h, "z", 3.01)
         assert denied(h.run("PreToolUse", "z", env=zero))
@@ -817,7 +847,7 @@ def test_override_written_by_an_earlier_version_still_counts():
 def test_override_message_says_when_credits_are_off():
     with Home() as h:
         h.run("PostToolUse", raw=app_response(("5-hour limit", 98, FUTURE), extra=credits(None, enabled=False, limit=None)))
-        said = note(h.run("UserPromptSubmit", "x", prompt="continue anyway"))
+        said = note(h.run("UserPromptSubmit", "x", prompt=OVERRIDE))
         assert "switched off for this plan" in said and "credit allowance" not in said
         assert "Usage credits: off" in h.cli("status")[1]
 
@@ -922,7 +952,7 @@ def test_writers_at_the_same_time_do_not_lose_an_accepted_override():
             writers = [threading.Thread(target=cost, args=(h, f"other{i}-{n}", 1.0, 98)) for n in range(6)]
             for w in writers:
                 w.start()
-            said = note(h.run("UserPromptSubmit", sid, prompt="continue anyway"))
+            said = note(h.run("UserPromptSubmit", sid, prompt=OVERRIDE))
             for w in writers:
                 w.join()
             assert "override accepted" in said
@@ -951,7 +981,7 @@ def test_allowance_survives_a_new_month_and_a_cleared_session():
     five = {"RESERVE_USAGE_CREDIT_ALLOWANCE": "5"}
     with Home() as h:
         spend_reading(h, "40.00")
-        h.run("UserPromptSubmit", "m", prompt="continue anyway", env=five)
+        h.run("UserPromptSubmit", "m", prompt=OVERRIDE, env=five)
         spend_reading(h, "0.00"); h.run("PreToolUse", "m", env=five) # the month rolled over
         spend_reading(h, "3.00")
         assert h.run("PreToolUse", "m", env=five) is None
@@ -960,7 +990,7 @@ def test_allowance_survives_a_new_month_and_a_cleared_session():
         assert denied(out) and "(6.00 of 5.00" in reason(out)
     with Home() as h:
         cost(h, "k", 50.00)
-        h.run("UserPromptSubmit", "k", prompt="continue anyway", env=five)
+        h.run("UserPromptSubmit", "k", prompt=OVERRIDE, env=five)
         cost(h, "k", 2.00); h.run("PreToolUse", "k", env=five)       # /clear put the cost back near 0
         cost(h, "k", 4.00)
         assert h.run("PreToolUse", "k", env=five) is None
@@ -974,7 +1004,7 @@ def test_old_spend_and_cost_figures_are_not_used():
         h.fig(100, spend={"enabled": True, "spent": 10.0, "limit": 500.0, "currency": "USD",
                           "at": time.time() - 10 * 86400})
         assert "an old figure" in h.cli("status")[1]
-        assert "cannot be measured" in note(h.run("UserPromptSubmit", "s", prompt="continue anyway", env=ALLOW1))
+        assert "cannot be measured" in note(h.run("UserPromptSubmit", "s", prompt=OVERRIDE, env=ALLOW1))
         assert h.read()["overrides"]["s"]["spent"] is None
         spend_reading(h, "10.00")
         assert "an old figure" not in h.cli("status")[1]
@@ -985,7 +1015,7 @@ def test_old_spend_and_cost_figures_are_not_used():
         c["costs"] = {"q": [5.0, time.time() - 3600]}
         with open(h.cache, "w") as f:
             json.dump(c, f)
-        h.run("UserPromptSubmit", "q", prompt="continue anyway", env=ALLOW1)
+        h.run("UserPromptSubmit", "q", prompt=OVERRIDE, env=ALLOW1)
         spend_reading(h, "2.50")
         out = h.run("PreToolUse", "q", env=ALLOW1)
         assert denied(out) and "every session on this plan" in reason(out)
@@ -994,7 +1024,7 @@ def test_old_spend_and_cost_figures_are_not_used():
 def test_spend_seen_by_both_measures_is_counted_once():
     with Home() as h:
         spend_reading(h, "10.00"); cost(h, "both", 2.00)
-        h.run("UserPromptSubmit", "both", prompt="continue anyway", env=ALLOW1)
+        h.run("UserPromptSubmit", "both", prompt=OVERRIDE, env=ALLOW1)
         spend_reading(h, "10.60"); cost(h, "both", 2.60)             # the same 0.60, seen twice
         assert h.run("PreToolUse", "both", env=ALLOW1) is None
         assert abs(h.read()["overrides"]["both"]["used"] - 0.6) < 1e-9
@@ -1004,7 +1034,7 @@ def test_a_second_measure_appearing_does_not_reset_the_allowance():
     five = {"RESERVE_USAGE_CREDIT_ALLOWANCE": "5"}
     with Home() as h:
         spend_reading(h, "0.00")
-        h.run("UserPromptSubmit", "sw", prompt="continue anyway", env=five)
+        h.run("UserPromptSubmit", "sw", prompt=OVERRIDE, env=five)
         spend_reading(h, "30.00")
         assert denied(h.run("PreToolUse", "sw", env=five))
         cost(h, "sw", 12.00)                                         # the status line starts reporting
@@ -1048,7 +1078,7 @@ def test_a_failed_check_leaves_no_field_names_in_the_cache():
 def test_set_tidies_what_it_saves_and_says_when_the_environment_wins():
     with Home() as h:
         assert h.cli("set", "allowance", "-0")[0] == 0
-        assert '"continue anyway": 0.00 per chat' in h.cli("status")[1]
+        assert "after an override: 0.00 per chat" in h.cli("status")[1]
         assert "wind down at 90.5%" in h.cli("set", "warn", "90.5")[1]
         code, out = h.cli("set", "allowance", "3", env={"RESERVE_USAGE_CREDIT_ALLOWANCE": "9"})
         assert code == 0 and "RESERVE_USAGE_CREDIT_ALLOWANCE is set in the environment and wins" in out
@@ -1059,7 +1089,7 @@ def test_zero_allowance_gives_no_finish_note_before_anything_is_spent():
     zero = {"RESERVE_USAGE_CREDIT_ALLOWANCE": "0"}
     with Home() as h:
         cost(h, "z0", 3.00)
-        h.run("UserPromptSubmit", "z0", prompt="continue anyway", env=zero)
+        h.run("UserPromptSubmit", "z0", prompt=OVERRIDE, env=zero)
         assert h.run("PostToolUse", "z0", env=zero) is None
 
 
@@ -1073,7 +1103,7 @@ def test_odd_hook_input_is_still_blocked_at_the_stop_percent():
         raw = json.dumps({"hook_event_name": "PreToolUse", "session_id": 7, "tool_name": "Read"})
         assert denied(h.run("PreToolUse", raw=raw))
         h.run("UserPromptSubmit", raw=json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": 7,
-                                                  "prompt": "continue anyway"}))
+                                                  "prompt": OVERRIDE}))
         assert h.run("PreToolUse", raw=raw) is None                  # a numeric session id works throughout
 
 
@@ -1081,7 +1111,7 @@ def test_desktop_chat_with_an_allowance_is_asked_for_a_spend_figure():
     with Home() as h:
         h.fig(100)
         env = dict(DESKTOP, **ALLOW1)
-        h.run("UserPromptSubmit", "dk", prompt="continue anyway", env=env)
+        h.run("UserPromptSubmit", "dk", prompt=OVERRIDE, env=env)
         assert "no current figure for credit spend" in note(h.run("PostToolUse", "dk", env=env))
         assert h.run("PostToolUse", "dk", env=env) is None           # throttled
         assert h.run("PostToolUse", "dk", env=ALLOW1) is None        # a terminal has no such tool
@@ -1172,7 +1202,7 @@ def test_credit_spend_of_another_plan_is_not_counted_against_a_chat():
     with Home() as h:
         h.run("PostToolUse", raw=app_response(("5-hour limit", 100, FUTURE), extra=credits("10.00")), org=TEAM)
         h.run("PostToolUse", raw=five_hour(100), org=PERSONAL)
-        heard = note(h.run("UserPromptSubmit", "mine", prompt="continue anyway", env=ALLOW1, org=PERSONAL))
+        heard = note(h.run("UserPromptSubmit", "mine", prompt=OVERRIDE, env=ALLOW1, org=PERSONAL))
         assert "override accepted" in heard
         h.run("PostToolUse", raw=app_response(("5-hour limit", 100, FUTURE), extra=credits("90.00")), org=TEAM)
         assert h.run("PreToolUse", "mine", env=ALLOW1, org=PERSONAL) is None

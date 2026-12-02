@@ -7,7 +7,8 @@ As a hook (no arguments; reads the hook event on stdin):
                     the model to wrap up.
   PreToolUse        at >= STOP % denies new work and ends the turn (saving state stays allowed).
   UserPromptSubmit  at >= STOP % adds a note so the model answers briefly without tools; the
-                    phrase "continue anyway" lifts the guard for that chat until the window resets.
+                    typed command /reserve-usage-credit:override lifts the guard for that chat
+                    until the window resets (so does the phrase "continue anyway", if switched on).
 
 As a command:
   reserve_usage_credit.py status              what the guard knows now, and from which source
@@ -19,8 +20,11 @@ As a command:
   reserve_usage_credit.py set warn N   percent at which sessions wind down (saved)
   reserve_usage_credit.py set stop N   percent at which new work is blocked (saved)
   reserve_usage_credit.py set allowance N|off
-                                     usage credits one chat may spend after "continue anyway"
+                                     usage credits one chat may spend after an override
                                      before new work is blocked again (off = no cap)
+  reserve_usage_credit.py set phrase on|off
+                                     also accept the typed phrase "continue anyway" as an
+                                     override (off by default: it is easy to type by accident)
   reserve_usage_credit.py statusline-command  copy this script to the state folder (a path that survives
                                      plugin updates) and print the status line command to use
 
@@ -77,11 +81,13 @@ CREDITS_FROM = 99.5       # plan usage (percent) from which further work is paid
 RESET_TIP = (" If this plan was given a free limit reset, using it refills the limit without "
              "spending credits: Settings > Usage > Limit resets in Claude on the web, the desktop "
              "app or the mobile app (it cannot be used from inside Claude Code).")
-# The phrase must be the whole message (a leading "ok," or "yes" is fine), so text that merely
-# quotes it, such as a pasted log or another agent's report, never lifts the guard.
+# An override must be the whole message, so text that merely quotes it, such as a pasted log or
+# another agent's report, never lifts the guard. The command always works. The phrase is ordinary
+# English that can be typed in answer to something else, so it works only once switched on.
+OVERRIDE_COMMAND = "/reserve-usage-credit:override"
+OVERRIDE_TYPED = re.compile(r"\s*" + re.escape(OVERRIDE_COMMAND) + r"\s*", re.I)
 OVERRIDE_PHRASE = re.compile(
-    r"\s*(?:(?:ok|okay|yes|please)[,.!]?\s+)*(?:continue anyway|override (?:the )?guard)[.!]?\s*"
-    r"|\s*/reserve-usage-credit:override\s*", re.I)
+    r"\s*(?:(?:ok|okay|yes|please)[,.!]?\s+)*(?:continue anyway|override (?:the )?guard)[.!]?\s*", re.I)
 OVERRIDE_MAX_SECS = 8 * 86400  # an override never outlives a weekly window
 SAVE_STATE_TOOLS = {"Write", "Edit", "NotebookEdit"}
 # One plain git command: no second command, substitution, redirect or --output.
@@ -152,6 +158,24 @@ def credit_allowance():
     if os.environ.get("RESERVE_USAGE_CREDIT_ALLOWANCE", "").strip().lower() == "off":
         return None
     return setting("allowance", None, 0, MAX_ALLOWANCE)
+
+
+def phrase_on():
+    """True when the typed phrase also counts as an override: env RESERVE_USAGE_CREDIT_PHRASE
+    (on/off) wins, then config.json. Off unless it says on."""
+    raw = os.environ.get("RESERVE_USAGE_CREDIT_PHRASE", "").strip().lower()
+    if raw in ("on", "off"):
+        return raw == "on"
+    return load_json(CONFIG).get("phrase") is True
+
+
+def is_override(prompt):
+    prompt = str(prompt or "")
+    return bool(OVERRIDE_TYPED.fullmatch(prompt) or (phrase_on() and OVERRIDE_PHRASE.fullmatch(prompt)))
+
+
+def how_to_override():
+    return OVERRIDE_COMMAND + (' or "continue anyway"' if phrase_on() else "")
 
 
 def part(cache, key):
@@ -692,7 +716,7 @@ def hook_main():
     pct, resets, label, _source = current_figure(cache)
     name = limit_name(label)
 
-    if event == "UserPromptSubmit" and OVERRIDE_PHRASE.fullmatch(str(hook.get("prompt") or "")):
+    if event == "UserPromptSubmit" and is_override(hook.get("prompt")):
         sid = session_id(hook)
         part(cache, "overrides")[sid] = {
             "until": min(reset_ts(resets) or time.time() + 5 * 3600, time.time() + OVERRIDE_MAX_SECS),
@@ -728,8 +752,8 @@ def hook_main():
         msg = (f"reserve-usage-credit: {name} at {pct:.0f}%{when}. New work is blocked so this "
                "session does not run past the limit and into usage credits. Saving state "
                "(Write, Edit, a one-line git add or commit) is still allowed; do that if needed, report, and "
-               f"stop.{come_back(resets)} To override in this chat only, type \"continue anyway\" or "
-               "/reserve-usage-credit:override."
+               f"stop.{come_back(resets)} To override in this chat only, type "
+               f"{how_to_override()}."
                + RESET_TIP)
         emit({
             "continue": False,
@@ -754,7 +778,7 @@ def hook_main():
             f"reserve-usage-credit: {name} at {pct:.0f}%{when}; new work is blocked. Do not start "
             "new work. Saving state (Write, Edit, git add/commit) is still allowed if something is "
             f"unsaved. Answer briefly, and tell the user:{come_back(resets)} To override in this "
-            "chat only, they can type \"continue anyway\" or /reserve-usage-credit:override." + RESET_TIP))
+            f"chat only, they can type {how_to_override()}." + RESET_TIP))
 
 
 def amount(value, currency=None):
@@ -793,7 +817,7 @@ def allowance_check(cache, hook, event, pct):
                 f"{amount(allowance)}, measured as {basis}). New work is blocked. Saving state "
                 "(Write, Edit, a one-line git add or commit) is still allowed; do that if needed, "
                 "report, and stop. To allow the same amount again in this chat, the user can type "
-                "\"continue anyway\" or /reserve-usage-credit:override.")
+                f"{how_to_override()}.")
     if event == "PostToolUse" and used > 0 and used >= allowance * ALLOWANCE_NEAR and not entry.get("told"):
         entry["told"] = True
         save_cache(cache)
@@ -834,7 +858,10 @@ def cmd_status():
     print(f"Plan record: {session_org(cache)}")
     print(f"Thresholds: wind down at {WARN:.0f}%, block new work at {STOP:.0f}%")
     allowance = credit_allowance()
-    print("Credit allowance after \"continue anyway\": "
+    print(f"Override: type {OVERRIDE_COMMAND} as your whole message"
+          + ('; the phrase "continue anyway" also works (switched on)' if phrase_on() else
+             "; the phrase \"continue anyway\" is off"))
+    print("Credit allowance after an override: "
           + ("no cap" if allowance is None else f"{amount(allowance)} per chat"))
     print(f"Login source: {'on' if login_source_on() else 'off'}")
     pct, resets, label, source = current_figure(cache)
@@ -931,13 +958,18 @@ def cmd_login_source(args):
 
 def cmd_set(args):
     """Save a threshold or the credit allowance in config.json."""
-    usage = "usage: reserve_usage_credit.py set warn N | set stop N | set allowance N|off"
-    if len(args) != 2 or args[0] not in ("warn", "stop", "allowance"):
+    usage = "usage: reserve_usage_credit.py set warn N | set stop N | set allowance N|off | set phrase on|off"
+    if len(args) != 2 or args[0] not in ("warn", "stop", "allowance", "phrase"):
         print(usage)
         return 2
     name, raw = args
     config = load_json(CONFIG)
-    if name == "allowance":
+    if name == "phrase":
+        if raw.lower() not in ("on", "off"):
+            print(usage)
+            return 2
+        value = True if raw.lower() == "on" else None
+    elif name == "allowance":
         value = None if raw.lower() == "off" else number(raw, 0, MAX_ALLOWANCE)
         value = value + 0.0 if value is not None else None          # -0 is 0
         if value is None and raw.lower() != "off":
@@ -956,8 +988,14 @@ def cmd_set(args):
     else:
         config[name] = value
     save_json(CONFIG, config)
-    if name == "allowance":
-        print("Credit allowance: " + ("no cap." if value is None else f"{amount(value)} per chat after \"continue anyway\"."))
+    if name == "phrase":
+        print(("On: typing \"continue anyway\" as a whole message now lifts the guard for that chat, "
+               "at any usage level, until the window resets. It is ordinary English: typed in answer "
+               "to an unrelated question it still counts, and that chat can then spend usage credits. "
+               "Claude Code shows a line each time an override is accepted.") if value else
+              f"Off: only the typed command {OVERRIDE_COMMAND} lifts the guard.")
+    elif name == "allowance":
+        print("Credit allowance: " + ("no cap." if value is None else f"{amount(value)} per chat after an override."))
     else:
         print(f"Saved: {'wind down' if name == 'warn' else 'block new work'} at {value:g}%.")
     if os.environ.get("RESERVE_USAGE_CREDIT_" + name.upper()):

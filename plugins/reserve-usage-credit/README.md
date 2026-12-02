@@ -16,8 +16,8 @@ reset.
 | Below 90% | Nothing. The guard stays silent. |
 | 90% and above | Claude is told to finish the step it is on, run the checks that settle the work already done, save state and report. |
 | 97% and above | New tool calls are blocked and the turn ends. Saving state (Write, Edit, a one-line `git add` or `git commit`) is still allowed. The message says when the window resets. |
-| You type `/reserve-usage-credit:override` or `continue anyway` | The guard lifts for that one chat until the window resets, and Claude Code shows a line confirming it. This is how you spend credits on purpose. Either one has to be your whole message, so quoted text never triggers it, and Claude cannot run the command for you. |
-| The chat spends its credit allowance | If you set one, new work is blocked again once that chat has spent that much in usage credits. Typing `continue anyway` again allows the same amount again. |
+| You type `/reserve-usage-credit:override` | The guard lifts for that one chat until the window resets, and Claude Code shows a line confirming it. This is how you spend credits on purpose. It has to be your whole message, so quoted text never triggers it, and Claude cannot run the command for you. |
+| The chat spends its credit allowance | If you set one, new work is blocked again once that chat has spent that much in usage credits. Typing the override again allows the same amount again. |
 
 It watches every plan window (5-hour and each weekly one) and acts on the fullest. A reading is
 kept per plan, so switching between a personal and a team plan never mixes their figures.
@@ -79,7 +79,7 @@ The whole plugin is one Python file with no dependencies, so you can read exactl
 
 ## Spending credits on purpose
 
-By default `continue anyway` has no cap: the chat works until the window resets. To cap it, set
+By default an override has no cap: the chat works until the window resets. To cap it, set
 a credit allowance. It is the amount of usage credits one chat may spend to finish up:
 
 ```bash
@@ -88,6 +88,21 @@ python3 plugins/reserve-usage-credit/scripts/reserve_usage_credit.py set allowan
 
 At three quarters of the allowance the session is told to finish its step and save. When the
 allowance is spent, new work is blocked again; saving state stays allowed.
+
+### A typed phrase, if you want one
+
+The command is the only override unless you switch on a phrase as well:
+
+```bash
+python3 plugins/reserve-usage-credit/scripts/reserve_usage_credit.py set phrase on
+```
+
+After that, typing `continue anyway` as your whole message also lifts the guard. It is off by
+default because it is ordinary English. If Claude asks "two tests fail, continue anyway?" and
+you answer with those words, the guard is lifted for that chat until the window resets, at
+whatever usage level you were at, and the chat can then run into usage credits. The line
+Claude Code shows when an override is accepted is the only warning. `set phrase off` switches
+it back off.
 
 How the spend is measured, in order of preference:
 
@@ -113,13 +128,14 @@ one, the guard lifts by itself on the next reading.
 ## Settings
 
 `/reserve-usage-credit:setup` asks for the first three and saves them. The matching `set`
-commands are `set warn N`, `set stop N` and `set allowance N` (or `off`).
+commands are `set warn N`, `set stop N`, `set allowance N` (or `off`) and `set phrase on` (or `off`).
 
 | Setting | Default | Meaning |
 |---|---|---|
 | Wind-down percent (`set warn`, or `RESERVE_USAGE_CREDIT_WARN`) | 90 | Percent at which Claude is told to wind down. |
 | Stop percent (`set stop`, or `RESERVE_USAGE_CREDIT_STOP`) | 97 | Percent at which new work is blocked. Must be above the wind-down percent. |
-| Credit allowance (`set allowance`, or `RESERVE_USAGE_CREDIT_ALLOWANCE`) | no cap | Usage credits one chat may spend after `continue anyway`. |
+| Credit allowance (`set allowance`, or `RESERVE_USAGE_CREDIT_ALLOWANCE`) | no cap | Usage credits one chat may spend after an override. |
+| Override phrase (`set phrase`, or `RESERVE_USAGE_CREDIT_PHRASE=on`) | off | Whether typing `continue anyway` also lifts the guard. The command `/reserve-usage-credit:override` always does. |
 | `RESERVE_USAGE_CREDIT=off` | | Switches the guard off for that session. |
 | A file named `off` in the state folder | | Switches the guard off everywhere. |
 | `RESERVE_USAGE_CREDIT_LOGIN_SOURCE=on` or `off` | | Overrides the saved login-source choice. |

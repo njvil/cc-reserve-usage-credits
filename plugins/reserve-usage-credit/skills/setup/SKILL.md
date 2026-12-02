@@ -79,22 +79,33 @@ exists on the PATH, so say that plainly when it comes up.
      step, save and report. Default 90. Lower it for sessions that take long to wrap up.
    - *Stop at:* the percent at which new work is blocked. Default 97. It must be above the
      wind-down percent.
-   - *Credit allowance:* how much in usage credits one chat may spend after the user types
-     `continue anyway`, before new work is blocked again. Default: no cap. Say plainly how it
+   - *Credit allowance:* how much in usage credits one chat may spend after the user
+     overrides the guard, before new work is blocked again. Default: no cap. Say plainly how it
      is measured: from the session cost the status line reports (that session only, an estimate
      at API prices, so it needs the status line source from step 4), or else from the plan's
      credit spend (every session on the plan, and only as fresh as the last reading). Where
      neither is reported, an allowance cannot be enforced.
 
-   Save each changed value with `... reserve_usage_credit.py set warn N`, `set stop N` and
-   `set allowance N` (or `set allowance off`). If a `set` is refused, tell the user why in one
+   - *Override phrase:* off by default. The guard is lifted for one chat by typing the command
+     `/reserve-usage-credit:override` as the whole message; only the user can do that. They can
+     also switch on a typed phrase, `continue anyway`. Offer it, and before they choose tell
+     them the caveats in plain words: it is ordinary English, so typing it in answer to an
+     unrelated question ("tests fail, continue anyway?") still lifts the guard; it counts at
+     any usage level, not only when the chat is blocked; and from then until the window resets
+     that chat can spend usage credits. Claude Code shows a line each time an override is
+     accepted, which is the only warning. Recommend leaving it off unless they find the
+     command awkward. Switch it on only after they say yes having heard this.
+
+   Save each changed value with `... reserve_usage_credit.py set warn N`, `set stop N`,
+   `set allowance N` (or `set allowance off`) and `set phrase on` (or `set phrase off`). If a `set` is refused, tell the user why in one
    line and ask again; do not pick a value for them.
 
 6. **Prove it.** Run `status` once more and report, in this order: the current reading and its
    source; every window with when it resets; whether usage credits are on and how much is
    spent, if the source reports it; the two thresholds and the credit allowance; and how to
-   spend credits on purpose: typing `continue anyway` lifts the guard for that one chat until
-   the window resets or its allowance is spent. If there is still no reading, say that the
+   spend credits on purpose: typing `/reserve-usage-credit:override` (and the phrase, if they
+   switched it on) lifts the guard for that one chat until the window resets or its allowance
+   is spent. If there is still no reading, say that the
    guard is not watching yet and name the one thing that would change that.
 
 ## Free limit resets

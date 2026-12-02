@@ -1,72 +1,170 @@
 # reserve-usage-credit
 
-Keep your usage credits for when you really need them.
+Stop long Claude Code sessions just short of your plan limit, with the work saved, so usage
+credits are only spent on purpose.
 
-A Claude Code plugin for long-running sessions. A session that works for hours, alone or with
-subagents, does not notice a plan limit coming (the 5-hour window or a weekly one). It either
-stalls until the reset, or, with usage credits switched on, carries on into paid usage without
-anyone deciding to spend it. With the guard, the session saves its work and stops just short
-of the limit. The credits stay untouched until you say so, for the work that cannot wait for a
-reset.
+You leave a session working for three hours. Somewhere in the second hour it reaches the
+5-hour plan limit in the middle of a step. If usage credits are off, it stalls there with
+nothing saved and nothing reported. If they are on, it keeps going on paid usage and nobody
+decided to spend that money. Claude cannot see either outcome coming, because a session is not
+told how much of the plan is used.
+
+This plugin (the guard) gives the session that number and acts on it:
+
+1. **Below 90% of a plan limit:** it stays out of the way.
+2. **At 90%:** Claude is told to finish the step it is on, run its checks, save and report.
+3. **At 97%:** new work is blocked. The session can still read files and save its work, and
+   the message says when the limit resets.
+
+If the work cannot wait for the reset, you type one command in that chat and it carries on,
+using usage credits if the plan has them. That is the only way credits get spent.
+
+**Who it is for:** anyone who runs long or unattended Claude Code sessions close to a 5-hour
+or weekly limit, with or without usage credits. Without credits, the gain is a clean stop
+instead of a stall mid-step. With credits, it is also that they are kept for the work you
+choose.
+
+**Know before you install:**
+
+- It needs a `python3` command and a short setup in a session. Until setup shows a live
+  reading, nothing is guarded.
+- In a terminal on a Team or Enterprise plan it only works if you let it read your Claude Code
+  login (off by default, explained below). The desktop app needs no such access on any plan.
+- It is a brake inside Claude Code, not a billing control. Keep a spend limit as the backstop.
 
 **Usage credits** (called extra usage on some plans) are pay-as-you-go usage that a plan can
 switch on, so that work continues after a plan limit is reached. They are billed on top of the
 plan.
 
-## What it does
-
-| Fullest plan limit | What happens |
-|---|---|
-| Below 90% | Nothing. The guard stays silent. |
-| 90% and above | Claude is told to finish the step it is on, run the checks that settle the work already done, save state and report. |
-| 97% and above | New tool calls are blocked and the turn ends. Saving state is still allowed: Write and Edit to your project files, and `git add`, `git commit`, `git status` and `git diff` (chained with `&&` or `;`, after a `cd`, and with a here-document commit message). The message says when that limit resets; after that time, any message in the chat carries on, unless another limit is also at the stop percent. |
-| You type `/reserve-usage-credit:override` | The guard lifts for that one chat until every limit that is full at that moment has reset, and Claude Code shows a line confirming it. This is how you spend credits on purpose. It has to be your whole message, so quoted text never triggers it. Claude cannot type the command for you, and while blocked it cannot edit the guard's own files or your Claude settings. |
-| The chat spends its credit allowance | If you set one, new work is blocked again once that chat has spent that much in usage credits. Typing the override again allows the same amount again. |
-
-The percent is how much of a plan limit is used. The guard watches every limit (the 5-hour one
-and each weekly one) and acts on whichever is fullest. Usage credits are not part of that
-percent: they are what gets spent after a limit reaches 100%. A reading is kept per plan, so
-switching between a personal and a team plan never mixes their figures.
-
-A "chat" here means one Claude Code session. An override belongs to the session it was typed
-in; a new session starts guarded. There is no command to take an override back: it ends when
-the limits that were full have reset, or when the chat has spent its credit allowance.
-
-### How this differs from the plan's own controls
+## How this differs from the plan's own controls
 
 | Control | What it does | What it leaves out |
 |---|---|---|
 | Usage credits switched off | Work stops when the limit is reached. | The stop comes mid-step, with nothing saved or reported, and there is no way to let one chat through. |
 | A monthly spend limit | Caps the total spent on credits. | It does not choose which work gets the credits: the first long session to hit the limit spends them. |
-| This guard | Stops each session just before the limit, with its work saved, and spends credits only in the chat where you typed the override. | It is advice and a brake inside Claude Code, not a billing control. Keep a spend limit as the backstop. |
+| A line in your instructions file telling Claude to watch usage | Costs nothing. | Claude cannot see the usage figure, so it cannot follow the instruction. |
+| This guard | Stops each session just before the limit, with its work saved, and spends credits only in the chat where you typed the override. | It only works where it can get a usage reading (see "When nothing is guarded"), and it is advice and a brake, not a billing control. |
 
-## Install
+## Getting started
 
-You need Python 3.8 or later, reachable as `python3`. There are no other dependencies. If
-there is no `python3` command the hooks cannot start, and the session runs unguarded with no
-warning. This is common on Windows, where Python is often installed as `python` or `py` only;
-Windows has had automated tests only, not a real session. Check first:
+1. **Check for Python.** The guard needs Python 3.8 or later, reachable as `python3`, and
+   nothing else.
 
-```bash
-python3 --version
-```
+   ```bash
+   python3 --version
+   ```
 
-```bash
-claude plugin marketplace add njvil/reserve-usage-credit
-```
+   If there is no `python3` command the hooks cannot start, and sessions run unguarded with no
+   warning. This is common on Windows, where Python is often installed as `python` or `py`
+   only. Windows has had automated tests only, not a real session.
 
-```bash
-claude plugin install reserve-usage-credit@reserve-usage-credit-marketplace
-```
+2. **Install.**
 
-Then start a new session and run `/reserve-usage-credit:setup`. Nothing is guarded until setup
-has found a usage source: it picks one with you and finishes by showing a live reading (for
-example "5-hour limit at 42%"). That reading is the sign that the guard is watching.
+   ```bash
+   claude plugin marketplace add njvil/reserve-usage-credit
+   ```
+
+   ```bash
+   claude plugin install reserve-usage-credit@reserve-usage-credit-marketplace
+   ```
+
+3. **Find out which plan you are on,** if you do not know. In a session, `/status` shows the
+   account and plan. It decides which usage source you will use:
+
+   | You work in | On this plan | Your usage source | Needs access to your login? |
+   |---|---|---|---|
+   | The desktop app | Any | The app's own usage tool | No |
+   | A terminal | Pro, Max or Ultra | The status line | No |
+   | A terminal | Team or Enterprise | The login source | Yes, and only if you agree |
+
+4. **Run setup.** Start a new session and type `/reserve-usage-credit:setup`. It works out the
+   source with you, asks before it changes any setting or touches the login, lets you keep or
+   change the two percents, and finishes by showing a live reading, for example "5-hour plan
+   limit at 42%, from the status line". That reading is the sign that the guard is watching.
+   If setup ends without one, it says "not guarded" and names what is missing.
+
+5. **Carry on working.** You will not hear from the guard again until a limit is near.
+
+### What a stop looks like
+
+At the stop percent, Claude's next tool call is refused with a message like this, and the turn
+ends:
+
+> reserve-usage-credit: 5-hour plan limit at 97% (resets in 1h 12m). New work is blocked so
+> this session does not run past the limit and into usage credits. Reading files (Read, Grep,
+> Glob) and saving state (Write, Edit, a plain git add or commit) are still allowed; other
+> shell commands, tests included, are not. [...] The limit resets at about 14:30. After that,
+> send any message in this chat to carry on.
+
+You then have three choices: wait for the reset and send any message; use a free limit reset
+if your plan was given one (see "Resets"); or spend credits on this chat by typing
+`/reserve-usage-credit:override` as your whole message.
+
+## What it does, in detail
+
+| Fullest plan limit | What happens |
+|---|---|
+| Below 90% | No wind-down and no block. The only things the guard may say are listed under "Other notices". |
+| 90% and above | Claude is told to start no new step, finish the one it is on, run the checks that settle the work already done (tests and other commands now, because they are blocked at the stop percent), save state and report. |
+| 97% and above | New work is blocked and the turn ends. Still allowed: reading files (Read, Grep, Glob); Write and Edit; `git add`, `git commit`, `git status` and `git diff`; and the desktop app's usage tool. Everything else is refused, including other shell commands, tests, web access and starting subagents. |
+| You type `/reserve-usage-credit:override` | The guard lifts for that one chat and Claude Code shows a line confirming it. It has to be your whole message, so quoted text never triggers it, and Claude cannot type it for you. |
+| The chat spends its credit allowance | If you set one, new work is blocked again once that chat has spent that much in usage credits. Typing the override again allows the same amount again. |
+
+The percent is how much of a plan limit is used. The guard watches every limit (the 5-hour one
+and each weekly one) and acts on whichever is fullest. Usage credits are not part of that
+percent: they are what gets spent after a limit reaches 100%.
+
+**A "chat"** here means one Claude Code session.
+
+**How long an override lasts.** It belongs to the session it was typed in; a new session
+starts guarded. It ends once every limit that was at or above the stop percent when you typed
+it has reset. If none was that full, it ends when the fullest limit resets; with no reading at
+all, after five hours; and never later than eight days. While it lasts, that chat gets no
+wind-down message either. There is no command to take an override back, so set a credit
+allowance if you want a cap.
+
+**The git commands** may be chained with `&&` or `;`, follow a `cd`, and use a here-document
+commit message. Nothing else may be mixed in.
+
+**While blocked, a session cannot write** to the guard's state folder, the plugin's code, or a
+Claude settings file (`settings.json` or `settings.local.json`, in your Claude config folder
+or in any project's `.claude` folder). Write and Edit to other files are allowed, wherever
+they are.
+
+**Subagents.** A subagent's tool calls pass through the same hooks, so a subagent is wound
+down and blocked like the session that started it. Starting a new subagent counts as new work
+and is refused while blocked.
+
+### Other notices
+
+- With no usage source, a terminal session is told once a day that the guard is not watching.
+  A desktop session with no current reading is asked to call the usage tool, about every ten
+  minutes while it is working.
+- When the terminal and the desktop app are known to be on different plans, a session says so
+  once a day.
+
+## When nothing is guarded
+
+The guard can only act on a reading. Without one it does nothing: no warning at 90%, no block
+at 97%. That is the case when:
+
+- setup has not been run, or ended without a reading;
+- you work in a terminal on a Team or Enterprise plan and the login source is off or has
+  stopped working;
+- a run has no status line and no desktop usage tool, such as a headless run (`claude -p`) or
+  a scheduled one, and the login source is off;
+- there is no `python3` command, or the hook fails for any reason. It fails open: the session
+  carries on.
+
+To see where a session stands, run `/reserve-usage-credit:setup` and ask for the status. A
+line reading "Current reading: none. NOT GUARDED" means what it says. With the status line
+source, the status line itself shows the reading (for example `5h 42% | wk 61%`) for as long
+as the guard is watching.
 
 ## Where the usage figure comes from
 
-The guard needs a usage figure, and Claude Code does not hand one to hooks directly. There are
-three sources. The first two need no access to your login.
+Claude Code does not hand a usage figure to hooks directly. There are three sources. The first
+two need no access to your login.
 
 | Source | Works where | What it needs |
 |---|---|---|
@@ -74,17 +172,21 @@ three sources. The first two need no access to your login.
 | The desktop app's usage tool (`mcp__ccd_session_mgmt__get_usage`) | The desktop app, on any plan it reports. | Nothing. The guard records the figure whenever a session calls the tool. A tool from another server with a similar name is ignored. |
 | Your Claude Code login | Anywhere you are logged in, including Team plans in the terminal. | Your explicit opt-in. Off by default. |
 
-Which one applies to you:
+Readings are filed per plan. A desktop session is told its plan by the app. A terminal session
+learns its plan by asking Claude Code (`claude auth status`), at most once an hour. So a
+terminal session and a desktop session on the same plan share one reading, and a personal and
+a team plan do not mix. Two things to know: for up to an hour after you run `/login` to switch
+plans, a terminal session may still file its reading under the old plan; and if Claude Code
+gives no answer, terminal sessions fall back to one shared record.
 
-- **Desktop app, any plan:** the usage tool. Setup calls it once and you are done.
-- **Terminal, on a Pro, Max or Ultra plan:** the status line.
-- **Terminal, on a Team or Enterprise plan:** the login source. The status line data is not
-  documented for these plans, so do not count on it. If you leave the login source off, or it
-  stops working, terminal sessions on these plans run unguarded.
+**The status line.** Setup adds a `statusLine` entry to your Claude `settings.json`, only
+after you agree. The line shows the reading, for example `5h 42% | wk 61%`. If you already
+have a status line, setup keeps it: your command still draws the line, and the guard reads the
+same data first. The entry then looks like this, with your own command at the end:
 
-For the status line source, setup adds a `statusLine` entry to your Claude `settings.json`,
-and only after you agree. If you already have a status line, setup does not replace it; it
-shows you how to pass the same data to the guard alongside yours.
+```
+python3 -I "<state folder>/reserve_usage_credit.py" statusline --then 'your-existing-command'
+```
 
 ### When the terminal and the desktop app are on different plans
 
@@ -95,13 +197,13 @@ is easy to miss. The guard flags it:
 
 - `/reserve-usage-credit:setup` and the `status` and `plans` commands say whether the two are
   on the same plan.
-- Once it is known that they differ, a session tells you so once a day.
+- While they differ, a session tells you so once a day. Before it does, it asks Claude Code
+  again, so the note stops once you have switched.
 
-To learn the terminal login's plan the guard asks Claude Code itself (`claude auth status`); it
-does not open the login for this, and it keeps only the plan's id and type. The desktop app's
-plan is recorded the first time a desktop session uses a tool with the plugin on. Nothing is
-sent anywhere. To put the terminal on the desktop app's plan, run `/login` in a terminal
-session.
+To learn the terminal login's plan the guard runs `claude auth status`. It does not open the
+login itself for this, and of the answer it keeps only the plan's id and type. The desktop
+app's plan is recorded the first time a desktop session uses a tool with the plugin on. To put
+the terminal on the desktop app's plan, run `/login` in a terminal session.
 
 ### The login source, plainly
 
@@ -120,10 +222,13 @@ guard:
 Before you opt in, know that:
 
 - on macOS the first read may show a Keychain prompt asking whether to allow access;
-- when the network is down, one tool call every two minutes can pause for a few seconds while
-  the request times out;
+- when the network is down, one tool call every two minutes can pause for up to eight seconds
+  while the request times out;
 - on a computer where the stored login belongs to a different plan than the session, the guard
-  refuses to use it for that session.
+  refuses to use it for that session;
+- you are trusting this plugin's code with that access for as long as the source is on. A
+  plugin update replaces the code, so if you keep automatic updates on, read `CHANGELOG.md`
+  when the version changes: anything that alters what is sent or stored is called out there.
 
 That address is the one behind `/usage`. Anthropic does not document it publicly, so it may
 change or stop working without notice; if it does, the guard records the failure and falls back
@@ -132,19 +237,26 @@ want the login source off, or set `RESERVE_USAGE_CREDIT_LOGIN_SOURCE=off` in you
 
 ## What leaves your computer, and what is kept on it
 
-**Sent out:** nothing, unless you switch the login source on. With it on, the only request the
-plugin ever makes is the one described above: your stored Claude Code login, to
-`https://api.anthropic.com/api/oauth/usage`. There is no telemetry and no other address in the
-code.
+**Sent out by the plugin:** nothing, unless you switch the login source on. With it on, the
+only request the plugin ever makes is the one described above: your stored Claude Code login,
+to `https://api.anthropic.com/api/oauth/usage`. There is no telemetry and no other address in
+the code.
+
+**Run by the plugin:** `claude auth status`, to learn which plan the terminal login is on (at
+most once an hour in a terminal session, and when you run setup, `status` or `plans`). What
+that command does is Claude Code's own behaviour, not this plugin's. And, if you asked setup to
+keep an existing status line, your own status line command.
 
 **Kept on disk**, in `reserve-usage-credit/` inside the Claude config folder (`~/.claude`
-unless `CLAUDE_CONFIG_DIR` is set), readable by your user account only:
+unless `CLAUDE_CONFIG_DIR` is set). On macOS and Linux the folder and its files are readable
+by your user account only; on Windows they have the folder's usual permissions.
 
 - `cache.json`: the latest usage reading for each plan (percent used, reset times, credit
-  spend if reported), filed under the plan's organisation id; the ids of chats that were warned
-  or overridden, with the time; each chat's last reported cost, used for the credit
-  allowance; and the plan id and type last seen for the terminal login and for the desktop
-  app. The chat entries expire by themselves.
+  spend if reported, the last login-source error by name), filed under the plan's organisation
+  id; the ids of chats that were warned or overridden, with the time; each chat's last
+  reported cost, used for the credit allowance; the plan id last seen for the desktop app and
+  the plan id and type last reported for the terminal login; and the times of the last
+  once-a-day notices. The chat entries expire by themselves.
 - `config.json`: your saved choices (the wind-down and stop percents, the credit allowance, the
   phrase and login-source switches).
 - a copy of the script, if you use the status line source, so the status line keeps working
@@ -157,14 +269,15 @@ The whole plugin is one Python file with no dependencies, so you can read exactl
 
 ## Spending credits on purpose
 
-By default an override has no cap: the chat works until the full limits have reset. To cap it, set
-a credit allowance. It is the amount of usage credits one chat may spend after an override. In
-a session, run `/reserve-usage-credit:setup` and say what you want, for example "set the credit
-allowance to 5". With an allowance set, an override goes like this:
+By default an override has no cap: the chat works for as long as the override lasts. To cap
+it, set a credit allowance. It is the amount of usage credits one chat may spend after an
+override. In a session, run `/reserve-usage-credit:setup` and say what you want, for example
+"set the credit allowance to 5". With an allowance set, an override goes like this:
 
 1. You type the override. The chat may now spend up to the allowance in usage credits.
 2. At three quarters of the allowance the session is told to finish its step and save.
-3. When the allowance is spent, new work is blocked again; saving state stays allowed.
+3. When the allowance is spent, new work is blocked again; reading files and saving state stay
+   allowed.
 4. Typing the override again allows the same amount again.
 
 The allowance never applies before an override, because without one the guard stops the chat
@@ -203,21 +316,24 @@ one, the guard lifts by itself on the next reading.
 
 ## Settings
 
-The easy way to change a setting is `/reserve-usage-credit:setup` in a session: say what you
-want changed and it runs the command for you. An environment variable wins over a saved value.
+The way to change a setting after install is `/reserve-usage-credit:setup` in a session: say
+what you want changed ("wind down at 85", "set the credit allowance to 5", "show the status")
+and it runs the command for you. An environment variable wins over a saved value.
 
 | Setting | Default | Meaning |
 |---|---|---|
 | Wind-down percent (`set warn N`, or `RESERVE_USAGE_CREDIT_WARN`) | 90 | Percent at which Claude is told to wind down. |
-| Stop percent (`set stop N`, or `RESERVE_USAGE_CREDIT_STOP`) | 97 | Percent at which new work is blocked. Must be above the wind-down percent. |
+| Stop percent (`set stop N`, or `RESERVE_USAGE_CREDIT_STOP`) | 97 | Percent at which new work is blocked. The `set` commands refuse a stop percent that is not above the wind-down percent. If environment values give such a pair anyway, the stop percent holds and there is no separate wind-down. |
 | Credit allowance (`set allowance N` or `off`, or `RESERVE_USAGE_CREDIT_ALLOWANCE`) | no cap | Usage credits one chat may spend after an override. |
 | Override phrase (`set phrase on` or `off`, or `RESERVE_USAGE_CREDIT_PHRASE=on`) | off | Whether typing `continue anyway` also lifts the guard. The command `/reserve-usage-credit:override` always does. |
 | `RESERVE_USAGE_CREDIT=off` | | Switches the guard off for that session. |
 | A file named `off` in the state folder (`reserve-usage-credit/` in the Claude config folder) | | Switches the guard off everywhere. |
 | `RESERVE_USAGE_CREDIT_LOGIN_SOURCE=on` or `off` | | Overrides the saved login-source choice. |
 
-The `set` commands, `status`, `plans`, `check` and `login-source on|off` belong to the script. From a
-copy of this repository you can run them yourself, for example:
+The names in brackets are commands of the plugin's script, which setup runs for you. So are
+`status` (what is set and the current reading), `plans` (whether the terminal and the desktop
+app are on the same plan), `check` (try the login source once and print the plan windows) and
+`login-source on|off`. From a copy of this repository you can run them yourself, for example:
 
 ```bash
 python3 plugins/reserve-usage-credit/scripts/reserve_usage_credit.py status
@@ -225,26 +341,24 @@ python3 plugins/reserve-usage-credit/scripts/reserve_usage_credit.py status
 
 ## Limits worth knowing
 
-- With no source set up, the guard does nothing except say so once a day. A headless or
-  background run with no status line and no usage tool is in that position unless the login
-  source is on.
-- The guard is a brake for a cooperating session, not a sandbox. Once blocked, a session cannot
-  write to the guard's state folder, its code or your Claude settings files, and cannot run
-  shell commands other than the git ones above. Before that point nothing stops a shell command
-  from changing those files. The allowed git commands run your repository's own git hooks.
+- The guard is a brake for a cooperating session, not a sandbox. Before a session is blocked,
+  nothing stops a shell command from changing the guard's files or your settings. The allowed
+  git commands run your repository's own git hooks.
 - Readings from the status line and the desktop app's usage tool expire after 10 minutes (an
   hour for a weekly-only plan that is far from its limit). A stale usage reading never blocks
   anything.
+- On macOS and Linux, Claude Code may not offer the Grep and Glob tools; Read is always there.
+  A blocked session that needs to search can still read files one by one.
 - The credit allowance uses cost and spend figures no older than 15 minutes, sampled each time
   that chat runs a tool. Spend between two samples is counted at the next one, so a chat can
-  pass its allowance by the cost of one step before it is blocked.
+  pass its allowance by the cost of one step before it is blocked. Whether a subagent's spend
+  shows up in its parent chat's cost figure has not been tested.
+- The hooks start Python on every prompt and twice per tool call. Measured on one Apple
+  laptop, each start took about 30 milliseconds, so about 60 milliseconds per tool call.
 - Hooks and the status line write one small cache file; writes are locked and merged so one
   does not undo another.
-- The hooks start Python on every prompt and every tool call. That adds a short pause to each
-  one.
 - On macOS with `CLAUDE_CONFIG_DIR` set, the login source reads only the credentials file, not
   the Keychain.
-- If any part of the hook fails, it fails open: your session carries on unguarded.
 
 ## Turning it off, and uninstalling
 
@@ -260,9 +374,13 @@ claude plugin uninstall reserve-usage-credit@reserve-usage-credit-marketplace
 claude plugin marketplace remove reserve-usage-credit-marketplace
 ```
 
-Uninstalling leaves two things behind for you to remove: the `reserve-usage-credit/` state
-folder in the Claude config folder, and, if setup added one, the `statusLine` entry in your
-Claude `settings.json` that points into that folder.
+Uninstalling leaves two things behind for you to remove. First, if setup added a `statusLine`
+entry to your Claude `settings.json`, delete that entry (or put your own command back). Then
+delete the state folder:
+
+```bash
+rm -r ~/.claude/reserve-usage-credit
+```
 
 ## Problems
 
@@ -279,8 +397,9 @@ Never include a login, token or key.
 python3 tests/test_reserve_usage_credit.py
 ```
 
-The tests use a throwaway config folder and a made-up login; none touches the network or a real
-account. `CHANGELOG.md` lists what changed in each version.
+The tests use a throwaway config folder, a made-up login and a stand-in for the `claude`
+command; none touches the network or a real account. `CHANGELOG.md` lists what changed in each
+version.
 
 ## License
 

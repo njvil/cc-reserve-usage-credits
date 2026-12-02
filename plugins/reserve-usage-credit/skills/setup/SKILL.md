@@ -6,7 +6,8 @@ description: Set up reserve-usage-credit - pick where it reads plan usage from, 
 # reserve-usage-credit setup
 
 The guard can only protect a plan it can see. Your job is to leave the user with one working
-usage source and a reading they have seen, or a plain statement of why there is none.
+usage source and a reading they have seen, or a plain statement that nothing is guarded and
+why. Never let setup end sounding finished when there is no reading.
 
 The guard script is `"${CLAUDE_PLUGIN_ROOT}/scripts/reserve_usage_credit.py"`. Run it with `python3`
 (`python` or `py -3` on Windows if `python3` is missing). The plugin's hooks call `python3`
@@ -33,8 +34,8 @@ exists on the PATH, so say that plainly when it comes up.
    If the user's message already names one change (for example "set the credit allowance to 5",
    "turn the phrase on", "turn the login source off"), go straight to the step that covers it,
    make that change and report the new `status`. Otherwise, if it shows a current reading, tell
-   the user the figure and its source, and ask whether they want to change anything. If not,
-   stop here.
+   the user the figure and its source, how far it is from the wind-down and stop percents, and
+   when that limit resets, and ask whether they want to change anything. If not, stop here.
 
 2. **Work out which sources this session can use**, and tell the user in two or three lines:
    - *Desktop app:* if you have the tool `mcp__ccd_session_mgmt__get_usage`, call it once now. The
@@ -44,10 +45,18 @@ exists on the PATH, so say that plainly when it comes up.
    - *Terminal, on a Team or Enterprise plan, or anywhere the two above give nothing:* the login
      source (step 3).
 
-   Then run `... reserve_usage_credit.py plans`. If it says the plans differ, tell the user
-   plainly before going on: terminal sessions here count against a different plan's limits and
-   usage credits than the desktop app shows, and `/login` in a terminal session switches the
-   terminal's plan. If it says the same plan, or that it could not tell, say so in one line.
+   If the user does not know their plan, `/status` in a session shows it.
+
+   Then run `... reserve_usage_credit.py plans`.
+   - Plans differ: tell the user plainly before going on. Terminal sessions here count against
+     a different plan's limits and usage credits than the desktop app shows, and `/login` in a
+     terminal session switches the terminal's plan.
+   - Same plan: say in one line that a reading taken in the desktop app also guards terminal
+     sessions on this computer for the ten minutes it stays current, and the other way round.
+     A terminal session still needs a source of its own to be guarded while the app is idle.
+   - Could not tell, or the desktop app's plan is not known yet: this is normal on a first run
+     and for someone who uses only the terminal or only the desktop app. Say so in one line and
+     move on; do not present it as a problem.
 
 3. **Login source: ask first.** Before running anything, ask the user (with a question card if
    you have one) and state all of this:
@@ -58,7 +67,18 @@ exists on the PATH, so say that plainly when it comes up.
      printed or written to disk.
    - That address is the one behind `/usage`. Anthropic does not document it publicly, so it
      can change or stop working without notice.
+   - On macOS the first read may show a Keychain prompt asking whether to allow access.
+   - When the network is down, one tool call every two minutes can pause for up to eight
+     seconds.
+   - If the stored login is for a different plan than a session, the guard refuses to use it
+     there.
+   - They are trusting the plugin's code with this for as long as it is on, and a plugin
+     update replaces that code; the changelog calls out any change to what is sent or stored.
    - It can be turned off at any time with `login-source off`.
+
+   If the user says no and this is a terminal on a Team or Enterprise plan, say plainly what
+   that means: terminal sessions on this plan will get no wind-down and no block, because the
+   guard has no reading there. Sessions in the desktop app are still guarded. Do not press.
 
    Only on a clear yes: run `... reserve_usage_credit.py check`. It reads the login once and prints the
    plan windows.
@@ -75,14 +95,20 @@ exists on the PATH, so say that plainly when it comes up.
    Claude config folder:
    - No `statusLine` there: offer to add
      `{"statusLine": {"type": "command", "command": "<the printed command>"}}`. Add it only on a yes.
-   - A `statusLine` already exists: do not replace it. Show the user how to keep theirs and feed
-     the guard too, by adding `--quiet` to the printed command and piping their status line's
-     input through it, and let them make that edit or ask you to.
-   Tell the user the reading appears after the next reply in a terminal session.
+   - A `statusLine` with a command already exists: keep it. Run
+     `... reserve_usage_credit.py statusline-command --then "<their existing command>"` (their
+     command exactly as it is in `settings.json`, as one quoted argument). It prints a command
+     that gives the guard the usage data and then runs theirs, so their line looks the same.
+     Show the user the old and the new entry and offer to replace the `command` value with the
+     printed one. Change it only on a yes. If they say no, say plainly that the status line
+     source is then not set up and terminal sessions have no reading from it.
+   Tell the user the reading appears after the next reply in a terminal session. Until `status`
+   shows it, do not say the guard is watching.
 
-5. **Choose the limits.** Ask the user these three things together (one question card if you
-   have one), showing the current value of each from `status`. Keep the defaults unless they
-   want a change.
+5. **Choose the limits.** Do this after a source is settled, not before. Ask the user these
+   three things together (one question card if you have one), showing the current value of
+   each from `status`. Keep the defaults unless they want a change; "keep the defaults" is a
+   complete answer.
    - *Wind down at:* the percent of the plan limit at which a session is told to finish its
      step, save and report. Default 90. Lower it for sessions that take long to wrap up.
    - *Stop at:* the percent at which new work is blocked. Default 97. It must be above the
@@ -94,9 +120,12 @@ exists on the PATH, so say that plainly when it comes up.
      credit spend (every session on the plan, and only as fresh as the last reading). Where
      neither is reported, an allowance cannot be enforced.
 
+   Then, as a separate and optional last question:
+
    - *Override phrase:* off by default. The guard is lifted for one chat by typing the command
      `/reserve-usage-credit:override` as the whole message; only the user can do that. They can
-     also switch on a typed phrase, `continue anyway`. Offer it, and before they choose tell
+     also switch on a typed phrase, `continue anyway`. Mention it in one line and say you
+     recommend leaving it off; go into it only if they are interested. Before they choose tell
      them the caveats in plain words: it is ordinary English, so typing it in answer to an
      unrelated question ("tests fail, continue anyway?") still lifts the guard; it counts at
      any usage level, not only when the chat is blocked; and from then until the window resets
@@ -108,13 +137,22 @@ exists on the PATH, so say that plainly when it comes up.
    `set allowance N` (or `set allowance off`) and `set phrase on` (or `set phrase off`). If a `set` is refused, tell the user why in one
    line and ask again; do not pick a value for them.
 
-6. **Prove it.** Run `status` once more and report, in this order: the current reading and its
-   source; every window with when it resets; whether usage credits are on and how much is
-   spent, if the source reports it; the two thresholds and the credit allowance; and how to
-   spend credits on purpose: typing `/reserve-usage-credit:override` (and the phrase, if they
-   switched it on) lifts the guard for that one chat until the window resets or its allowance
-   is spent. If there is still no reading, say that the
-   guard is not watching yet and name the one thing that would change that.
+6. **Prove it.** Run `status` once more and report, in this order:
+   - the current reading and its source;
+   - every window with when it resets;
+   - whether usage credits are on and how much is spent, if the source reports it;
+   - what will happen, in plain words with the user's own percents: at the wind-down percent
+     Claude is told to finish its step, run its checks, save and report; at the stop percent
+     new work is blocked, and only reading files and saving work stay allowed, until the limit
+     resets;
+   - the credit allowance;
+   - how to spend credits on purpose: typing `/reserve-usage-credit:override` (and the phrase,
+     if they switched it on) as a whole message lifts the guard for that one chat until the
+     limits that were full have reset or its allowance is spent.
+
+   If there is still no reading, do not report any of that as working. Say "not guarded yet":
+   nothing will be warned about or blocked in this kind of session, and name the one thing
+   that would change that.
 
 ## Free limit resets
 

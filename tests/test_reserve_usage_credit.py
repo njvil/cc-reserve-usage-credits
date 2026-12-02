@@ -90,7 +90,7 @@ class Home:
             e["SYSTEMROOT"] = WINDOWS_ROOT
         return e
 
-    def run(self, event, sid="s", tool="Read", command="", prompt=None, raw=None, env=None, org=ORG, path=None):
+    def run(self, event, sid="s", tool="Bash", command="", prompt=None, raw=None, env=None, org=ORG, path=None):
         hook = {"hook_event_name": event, "session_id": sid, "tool_name": tool,
                 "tool_input": {"command": command}}
         if path is not None:
@@ -776,7 +776,7 @@ def test_macos_reads_the_keychain_login():
                    RESERVE_USAGE_CREDIT_LOGIN_SOURCE="on", CLAUDE_CODE_ORGANIZATION_UUID=ORG)
         for k in GUARD_ENV + ("CLAUDE_CONFIG_DIR",):
             env.pop(k, None)
-        hook = json.dumps({"hook_event_name": "PreToolUse", "session_id": "k", "tool_name": "Read"})
+        hook = json.dumps({"hook_event_name": "PreToolUse", "session_id": "k", "tool_name": "Bash"})
         r = subprocess.run([sys.executable, "-I", G], input=hook, capture_output=True, text=True, env=env)
         assert r.returncode == 0 and r.stdout == "", r.stderr
         with open(os.path.join(home, ".claude", "reserve-usage-credit", "cache.json")) as f:
@@ -1209,7 +1209,7 @@ def test_odd_hook_input_is_still_blocked_at_the_stop_percent():
                      {"tool_name": "Bash", "tool_input": None}, {"tool_name": 5}):
             raw = json.dumps(dict(hook, hook_event_name="PreToolUse", session_id="odd"))
             assert denied(h.run("PreToolUse", raw=raw)), hook
-        raw = json.dumps({"hook_event_name": "PreToolUse", "session_id": 7, "tool_name": "Read"})
+        raw = json.dumps({"hook_event_name": "PreToolUse", "session_id": 7, "tool_name": "Bash"})
         assert denied(h.run("PreToolUse", raw=raw))
         h.run("UserPromptSubmit", raw=json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": 7,
                                                   "prompt": OVERRIDE}))
@@ -1403,15 +1403,98 @@ def test_a_terminal_compares_with_the_plan_a_desktop_session_last_recorded():
 
 
 def test_a_session_is_told_once_a_day_that_the_plans_differ():
+    differ, same = dict(DESKTOP, **auth("org-b")), dict(DESKTOP, **auth(ORG))
     with Home() as h:
         h.fig(40)
-        assert h.run("PostToolUse", env=DESKTOP) is None                           # nothing known to differ
-        h.cli("plans", env=dict(DESKTOP, **auth("org-b")))
-        assert "different plan" in note(h.run("PostToolUse", env=DESKTOP))
-        assert h.run("PostToolUse", env=DESKTOP) is None                           # once, not on every tool
-        h.cli("plans", env=dict(DESKTOP, **auth(ORG)))                             # the terminal logged in again
+        assert h.run("PostToolUse", env=differ) is None                            # nothing known to differ
+        h.cli("plans", env=differ)
+        assert "different plan" in note(h.run("PostToolUse", env=differ))
+        assert h.run("PostToolUse", env=differ) is None                            # once, not on every tool
         c = json.load(open(h.cache)); c["plan_note_at"] = 0; json.dump(c, open(h.cache, "w"))
-        assert h.run("PostToolUse", env=DESKTOP) is None
+        # A day later the terminal has logged in to the desktop's plan. Nobody ran `plans`: the
+        # hook asks Claude Code again before it says anything, and stays quiet.
+        assert h.run("PostToolUse", env=same) is None
+        c = json.load(open(h.cache)); c["plan_note_at"] = 0; json.dump(c, open(h.cache, "w"))
+        assert h.run("PostToolUse", env=same) is None                              # and it stays settled
+
+
+def test_a_blocked_session_can_still_look_at_files_but_not_run_commands_or_agents():
+    with Home() as h:
+        h.fig(98)
+        for tool in ("Read", "Grep", "Glob"):
+            assert h.run("PreToolUse", tool=tool, path="/proj/a.py") is None, tool
+        assert denied(h.run("PreToolUse", tool="Bash", command="python3 -m pytest -q"))
+        assert denied(h.run("PreToolUse", tool="Bash", command="cat a.py"))
+        for tool in ("Task", "Agent", "WebFetch", "mcp__other__read_file"):
+            assert denied(h.run("PreToolUse", tool=tool)), tool
+        # The same holds once a chat with an override has spent its credit allowance.
+        h.fig(100, spend={"enabled": True, "spent": 9.0, "at": time.time()})
+        cap = {"RESERVE_USAGE_CREDIT_ALLOWANCE": "1"}
+        h.run("UserPromptSubmit", "o", prompt=OVERRIDE, env=cap)
+        c = h.read(); c["spend"]["spent"] = 12.0; h.seed(**c)
+        assert h.run("PreToolUse", "o", tool="Read", path="/proj/a.py", env=cap) is None
+        assert denied(h.run("PreToolUse", "o", tool="Bash", command="make test", env=cap))
+
+
+def test_a_blocked_session_cannot_write_any_projects_claude_settings():
+    with Home() as h:
+        h.fig(98)
+        for path in ("/proj/.claude/settings.json", "/proj/.claude/settings.local.json",
+                     ".claude/settings.json", "/proj/sub/../.claude/settings.json"):
+            assert denied(h.run("PreToolUse", tool="Write", path=path)), path
+        for path in ("/proj/settings.json", "/proj/.claude/notes.md", "/proj/src/settings.json"):
+            assert h.run("PreToolUse", tool="Write", path=path) is None, path
+
+
+def test_a_wind_down_percent_at_or_above_the_stop_percent_gives_no_separate_wind_down():
+    wrong = {"RESERVE_USAGE_CREDIT_WARN": "99", "RESERVE_USAGE_CREDIT_STOP": "95"}
+    with Home() as h:
+        h.fig(96)
+        assert denied(h.run("PreToolUse", env=wrong))                              # the stop percent holds
+        assert "Wind down" in note(h.run("PostToolUse", env=wrong))                # and the session is told
+        out = h.cli("status", env=wrong)[1]
+        assert "block new work at 95%" in out and "no separate" in out and "99%" not in out
+
+
+def test_a_terminal_session_shares_the_reading_of_the_plan_claude_code_says_it_is_on():
+    with Home() as h:
+        h.fig(98, org=TEAM)                                                        # a desktop reading, team plan
+        assert denied(h.run("PreToolUse", env=auth(TEAM), org=""))                 # a terminal on that plan
+    with Home() as h:
+        h.fig(98, org=TEAM)
+        assert h.run("PreToolUse", env=auth(PERSONAL), org="") is None             # a terminal on another plan
+        # Its own status line reading is filed under its own plan, not under a shared record.
+        h.cli("statusline", stdin=statusline_input(55, 40), env=auth(PERSONAL), org="")
+        orgs = json.load(open(h.cache))["orgs"]
+        assert orgs[PERSONAL]["sl_pct"] == 55 and orgs[TEAM]["app_pct"] == 98 and "cli" not in orgs
+
+
+def test_claude_code_is_asked_for_the_terminals_plan_once_an_hour_not_on_every_call():
+    with Home() as h:
+        h.fig(98, org=TEAM)
+        assert denied(h.run("PreToolUse", env=auth(TEAM), org=""))
+        asked = json.load(open(h.cache))["cli_plan"][2]
+        assert denied(h.run("PreToolUse", env=auth(PERSONAL), org=""))             # not asked again yet
+        assert json.load(open(h.cache))["cli_plan"][2] == asked
+        c = json.load(open(h.cache)); c["cli_plan"][2] -= 3700; json.dump(c, open(h.cache, "w"))
+        assert h.run("PreToolUse", env=auth(PERSONAL), org="") is None             # an hour on: asked, moved
+        # With no answer at all the session falls back to the shared terminal record.
+        c = json.load(open(h.cache)); c["cli_plan"][2] -= 3700; json.dump(c, open(h.cache, "w"))
+        assert "Plan record: cli" in h.cli("status", org="")[1]
+
+
+def test_statusline_can_feed_the_guard_and_then_run_a_status_line_the_user_already_had():
+    theirs = f'"{sys.executable}" -c "import sys; print(len(sys.stdin.read()))"'
+    with Home() as h:
+        sent = statusline_input(61, 40)
+        code, out = h.cli("statusline", "--then", theirs, stdin=sent)
+        assert code == 0 and out.strip() == str(len(sent)), out                    # theirs got the same input
+        assert h.read()["sl_pct"] == 61                                            # and the guard got its reading
+        code, out = h.cli("statusline", "--then", theirs, stdin="not json")        # theirs still runs
+        assert code == 0 and out.strip() == "8", out
+        code, out = h.cli("statusline-command", "--then", "my-line --short")
+        assert code == 0 and out.strip().endswith("statusline --then 'my-line --short'" if os.name != "nt"
+                                                  else 'statusline --then "my-line --short"'), out
 
 
 def test_the_plugins_hook_wiring_runs_the_guard_for_every_event_it_needs():
@@ -1431,7 +1514,7 @@ def test_the_plugins_hook_wiring_runs_the_guard_for_every_event_it_needs():
         assert args[0] == "-I" and len(args) == 2 and os.path.samefile(args[1], G), event
         with Home() as h:
             h.fig(98)
-            sent = {"hook_event_name": event, "session_id": "s", "tool_name": "Read", "tool_input": {},
+            sent = {"hook_event_name": event, "session_id": "s", "tool_name": "Bash", "tool_input": {},
                     "prompt": "hello"}
             r = subprocess.run([sys.executable] + args, input=json.dumps(sent), capture_output=True,
                                text=True, env=h.env())

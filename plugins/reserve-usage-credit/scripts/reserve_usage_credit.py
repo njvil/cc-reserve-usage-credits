@@ -13,7 +13,9 @@ As a hook (no arguments; reads the hook event on stdin):
 As a command:
   reserve_usage_credit.py status              what the guard knows now, and from which source
   reserve_usage_credit.py statusline [--quiet]  status line command: records the plan usage Claude Code
-                                     passes on stdin, prints a short usage line
+                                     passes on stdin, prints a short usage line; with
+                                     --then "<command>" it hands the same input to a status
+                                     line command you already had and prints that instead
   reserve_usage_credit.py check               read the Claude Code login once and ask Anthropic for the
                                      plan usage; prints the windows, never the token
   reserve_usage_credit.py login-source on|off turn the login source on or off
@@ -93,6 +95,11 @@ OVERRIDE_TYPED = re.compile(r"\s*" + re.escape(OVERRIDE_COMMAND) + r"\s*", re.I)
 OVERRIDE_PHRASE = re.compile(r"\s*continue anyway[.!]?\s*", re.I)
 OVERRIDE_MAX_SECS = 8 * 86400  # an override never outlives a weekly window
 SAVE_STATE_TOOLS = {"Write", "Edit", "NotebookEdit"}
+# Looking at files stays allowed while blocked, so a session can finish checking what it already
+# did before it reports. Shell commands (tests included) do not: they can start anything.
+READ_TOOLS = {"Read", "Grep", "Glob", "LS", "NotebookRead"}
+STILL_ALLOWED = ("Reading files (Read, Grep, Glob) and saving state (Write, Edit, a plain git add "
+                 "or commit) are still allowed; other shell commands, tests included, are not")
 # The one tool whose result is trusted as a usage reading: the desktop app's own. A tool that
 # merely has a similar name (any MCP server can pick one) is not.
 GET_USAGE_TOOLS = {"mcp__ccd_session_mgmt__get_usage"}
@@ -163,6 +170,8 @@ def setting(name, default, lo, hi):
 
 WARN = setting("warn", 90.0, 1, 100)
 STOP = setting("stop", 97.0, 1, 100)
+if WARN >= STOP:   # only environment values can give this pair (`set` refuses it): no separate wind-down
+    WARN = STOP
 MAX_ALLOWANCE = 1e9
 
 
@@ -312,7 +321,7 @@ PLAN_SEEN_SECS = 7 * 86400     # how long a plan seen on the other side is still
 PLAN_NOTE_SECS = 86400         # how often a session is told the two plans differ
 
 
-def cli_login_plan():
+def cli_login_plan(timeout=5):
     """(plan id, plan type) of the login the command-line tool has stored, or (None, None).
     Claude Code is asked (`claude auth status`), so this script does not open the login; of
     the answer only the plan's id and type are kept."""
@@ -322,7 +331,7 @@ def cli_login_plan():
         return None, None
     try:
         told = json.loads(subprocess.run([claude, "auth", "status", "--json"], capture_output=True,
-                                         text=True, timeout=20).stdout)
+                                         text=True, timeout=timeout).stdout)
     except Exception:
         return None, None
     if not isinstance(told, dict) or not (told.get("storedClaudeAiLogin") or told.get("loggedIn")):
@@ -398,12 +407,37 @@ def cmd_plans():
     return code
 
 
+CLI_PLAN_SECS = 3600           # how often a terminal session asks Claude Code which plan it is on
+
+
+def terminal_plan(cache):
+    """The plan id of the terminal's stored login, or None. Claude Code is asked at most once
+    an hour; an answer of 'not known' is kept for the hour too, so a hook never asks twice."""
+    entry = cache.get("cli_plan")
+    if not (isinstance(entry, list) and len(entry) == 3 and isinstance(entry[2], (int, float))
+            and 0 <= time.time() - entry[2] < CLI_PLAN_SECS):
+        org, kind = cli_login_plan()
+        entry = cache["cli_plan"] = [org, kind, time.time()]
+        try:
+            save_cache(cache)
+        except OSError:
+            pass
+    return entry[0] or None
+
+
 def session_org(cache):
-    """Which plan this session is on: the id the app sets; for the command-line tool the stored
-    login's, else 'cli'; 'desktop' for a desktop session that was not told its plan."""
+    """Which plan this session is on: the id the app sets; in a terminal the stored login's
+    (from the login source while it is on, else as Claude Code reports it), else 'cli';
+    'desktop' for a desktop session that was not told its plan. A terminal session and a desktop
+    session on the same plan therefore share one record, and one reading."""
     if desktop_without_plan():
         return "desktop"
-    return str(os.environ.get("CLAUDE_CODE_ORGANIZATION_UUID") or cache.get("cli_org") or "cli")
+    org = os.environ.get("CLAUDE_CODE_ORGANIZATION_UUID")
+    if org:
+        return str(org)
+    if login_source_on() and cache.get("cli_org"):
+        return str(cache["cli_org"])
+    return str(terminal_plan(cache) or "cli")
 
 
 def record(cache):
@@ -764,6 +798,10 @@ def guards_own_file(hook):
         return True                                  # no readable target: do not wave it through
     target = os.path.join(str(hook.get("cwd") or os.getcwd()), os.path.expanduser(target))
     here = os.path.dirname(os.path.abspath(__file__))
+    # Any project's .claude/settings files too: they can switch plugins and hooks off.
+    folder, name = os.path.split(os.path.normpath(target))
+    if os.path.basename(folder) == ".claude" and name in ("settings.json", "settings.local.json"):
+        return True
     roots = [STATE, os.path.join(BASE, "settings.json"), os.path.join(BASE, "settings.local.json")]
     if os.path.basename(here) == "scripts":          # the plugin's own folder, not the stable copy's
         roots.append(os.path.dirname(here))
@@ -800,8 +838,11 @@ def plain_git(command):
     return git_seen
 
 
-def saving_state(hook):
+def allowed_while_blocked(hook):
+    """Looking at files, saving state and the usage tool; nothing that starts new work."""
     tool = str(hook.get("tool_name") or "")
+    if tool in READ_TOOLS:
+        return True
     if tool in SAVE_STATE_TOOLS:
         return not guards_own_file(hook)
     if tool in GET_USAGE_TOOLS:
@@ -889,12 +930,13 @@ def hook_main():
             and time.time() - cache.get("plan_note_at", 0) >= PLAN_NOTE_SECS:
         cache["plan_note_at"] = time.time()
         save_cache(cache)
-        context("PostToolUse", (
-            "reserve-usage-credit: when last checked, the terminal's Claude Code login was on a "
-            "different plan than the desktop app. Usage in terminal sessions counts against that "
-            "other plan's limits and usage credits. Carry on with the task at full scope, and in "
-            "your next reply to the user add one line saying so and that /login in a terminal "
-            "session switches the terminal's plan."))
+        if plan_report(cache)[0] == 2:      # ask Claude Code again: a /login may have fixed it
+            context("PostToolUse", (
+                "reserve-usage-credit: the terminal's Claude Code login is on a different plan "
+                "than the desktop app. Usage in terminal sessions counts against that other plan's "
+                "limits and usage credits. Carry on with the task at full scope, and in your next "
+                "reply to the user add one line saying so and that /login in a terminal session "
+                "switches the terminal's plan."))
 
     if event == "UserPromptSubmit" and is_override(hook.get("prompt")):
         sid = session_id(hook)
@@ -915,7 +957,7 @@ def hook_main():
         spent_out = allowance_check(cache, hook, event, pct)
         if not spent_out:
             return
-        if event == "PreToolUse" and not saving_state(hook):
+        if event == "PreToolUse" and not allowed_while_blocked(hook):
             emit({"continue": False, "stopReason": spent_out,
                   "hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                                          "permissionDecisionReason": spent_out}})
@@ -928,10 +970,10 @@ def hook_main():
         return
     when = f" (resets in {until(resets)})" if until(resets) else ""
 
-    if event == "PreToolUse" and pct >= STOP and not saving_state(hook):
+    if event == "PreToolUse" and pct >= STOP and not allowed_while_blocked(hook):
         msg = (f"reserve-usage-credit: {name} at {pct:.0f}%{when}. New work is blocked so this "
-               "session does not run past the limit and into usage credits. Saving state "
-               "(Write, Edit, a one-line git add or commit) is still allowed; do that if needed, report, and "
+               f"session does not run past the limit and into usage credits. {STILL_ALLOWED}. "
+               "Finish checking what is already done, save it, report where things stand, and "
                f"stop.{come_back(resets)} To override in this chat only, type "
                f"{how_to_override()}."
                + RESET_TIP)
@@ -950,14 +992,14 @@ def hook_main():
             f"reserve-usage-credit: {name} at {pct:.0f}%{when}. Wind down: start no new step, but "
             "finish the one you are on and run the checks that settle the work already done. A "
             "read or a command is cheap; do not skip one or report something unverified because "
-            "of usage. Then commit or write state to a file, report where things stand, and end "
-            f"the turn. New work is blocked at {STOP:.0f}%."))
+            "of usage. Run tests and other shell commands now: they are blocked at "
+            f"{STOP:.0f}%, where only reading files and saving state stay allowed. Then commit or "
+            "write state to a file, report where things stand, and end the turn."))
 
     if event == "UserPromptSubmit" and pct >= STOP:
         context("UserPromptSubmit", (
             f"reserve-usage-credit: {name} at {pct:.0f}%{when}; new work is blocked. Do not start "
-            "new work. Saving state (Write, Edit, git add/commit) is still allowed if something is "
-            f"unsaved. Answer briefly, and tell the user:{come_back(resets)} To override in this "
+            f"new work. {STILL_ALLOWED}. Answer briefly, and tell the user:{come_back(resets)} To override in this "
             f"chat only, they can type {how_to_override()}." + RESET_TIP))
 
 
@@ -994,9 +1036,8 @@ def allowance_check(cache, hook, event, pct):
     entry = part(cache, "overrides")[session_id(hook)]
     if used > 0 and used >= allowance:
         return (f"reserve-usage-credit: this chat has used its credit allowance ({amount(used)} of "
-                f"{amount(allowance)}, measured as {basis}). New work is blocked. Saving state "
-                "(Write, Edit, a one-line git add or commit) is still allowed; do that if needed, "
-                "report, and stop. To allow the same amount again in this chat, the user can type "
+                f"{amount(allowance)}, measured as {basis}). New work is blocked. {STILL_ALLOWED}. "
+                "Save what is unsaved, report, and stop. To allow the same amount again in this chat, the user can type "
                 f"{how_to_override()}.")
     if event == "PostToolUse" and used > 0 and used >= allowance * ALLOWANCE_NEAR and not entry.get("told"):
         entry["told"] = True
@@ -1036,7 +1077,9 @@ def cmd_status():
     cache = load_cache()
     print(f"State folder: {STATE}")
     print(f"Plan record: {session_org(cache)}")
-    print(f"Thresholds: wind down at {WARN:.0f}%, block new work at {STOP:.0f}%")
+    print(f"Thresholds: wind down at {WARN:.0f}%, block new work at {STOP:.0f}%"
+          + (" (the wind-down percent is not below the stop percent, so there is no separate "
+             "wind-down)" if WARN >= STOP else ""))
     allowance = credit_allowance()
     print(f"Override: type {OVERRIDE_COMMAND} as your whole message"
           + ('; the phrase "continue anyway" also works (switched on)' if phrase_on() else
@@ -1054,7 +1097,8 @@ def cmd_status():
         print(f"Login source problem: {rec['error']}")
     print("\n".join(plan_report(cache)[1]))
     if pct is None:
-        print("Current reading: none (the guard is not watching until a source reports)")
+        print("Current reading: none. NOT GUARDED: nothing is warned about or blocked in this "
+              "session until a source reports a reading")
         return 1
     print(f"Current reading: {limit_name(label)} at {pct:.0f}%, from the {source}")
     if until(resets):
@@ -1071,11 +1115,17 @@ def cmd_status():
 
 
 def cmd_statusline(args):
+    """Record what Claude Code passed to the status line and print a short usage line. With
+    `--then "<command>"` the same input is then handed to that command (a status line the user
+    already had), whose output is the status line."""
+    raw = sys.stdin.read()
+    then = args[args.index("--then") + 1] if "--then" in args[:-1] else None
     try:
-        data = json.load(sys.stdin)
+        data = json.loads(raw)
     except Exception:
-        return 0
-    data = data if isinstance(data, dict) else {}
+        data = None
+    if not isinstance(data, dict):
+        return subprocess.run(then, shell=True, input=raw, text=True).returncode if then else 0
     cache = load_cache()
     windows = plan_windows(data.get("rate_limits") if isinstance(data.get("rate_limits"), dict) else None)
     cost = number((data.get("cost") or {}).get("total_cost_usd") if isinstance(data.get("cost"), dict)
@@ -1088,6 +1138,9 @@ def cmd_statusline(args):
             store_reading(cache, "sl", windows)
     except OSError:
         pass
+    if then:
+        sys.stdout.flush()
+        return subprocess.run(then, shell=True, input=raw, text=True).returncode
     if "--quiet" not in args:
         short = {"5-hour": "5h", "Weekly (all models)": "wk"}
         print(" | ".join(f"{short.get(label, label)} {pct:.0f}%" for label, pct, _ in windows)
@@ -1187,7 +1240,7 @@ def cmd_set(args):
     return 0
 
 
-def cmd_statusline_command():
+def cmd_statusline_command(args=()):
     import shutil
     os.makedirs(STATE, mode=0o700, exist_ok=True)
     private(STATE, 0o700)
@@ -1195,7 +1248,10 @@ def cmd_statusline_command():
     if os.path.abspath(__file__) != os.path.abspath(stable):
         shutil.copyfile(os.path.abspath(__file__), stable)
     # -I: Python must not load modules from the script's own folder or from PYTHON* variables.
-    print(f'python3 -I "{stable}" statusline')
+    then = ""
+    if len(args) == 2 and args[0] == "--then":      # keep a status line the user already has
+        then = " --then " + (subprocess.list2cmdline([args[1]]) if os.name == "nt" else shlex.quote(args[1]))
+    print(f'python3 -I "{stable}" statusline{then}')
     return 0
 
 
@@ -1250,7 +1306,7 @@ def run_command(argv):
     if cmd == "set":
         return cmd_set(args)
     if cmd == "statusline-command":
-        return cmd_statusline_command()
+        return cmd_statusline_command(args)
     print(__doc__)
     return 2
 

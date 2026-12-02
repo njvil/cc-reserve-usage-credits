@@ -1,7 +1,7 @@
 {
   "name": "reserve-usage-credit",
   "version": "0.1.0",
-  "description": "Keeps your usage credits for when you really need them: winds long-running Claude Code sessions down before a 5-hour or weekly plan limit is hit.",
+  "description": "Stops long Claude Code sessions just short of a 5-hour or weekly plan limit, with their work saved, so usage credits are only spent on purpose.",
   "author": {
     "name": "njvil"
   },
@@ -10,6 +10,8 @@
     "usage",
     "limits",
     "credits",
-    "hooks"
+    "hooks",
+    "long-running",
+    "team"
   ]
 }

@@ -19,5 +19,5 @@ override itself; nothing you run grants it, and you must not try to grant it ano
 2. Then carry on with what the user was doing before the guard stopped the chat. If it is not
    clear what that was, ask.
 
-Other chats stay guarded. To cap what one chat may spend after an override, the user can run
+While the override lasts this chat gets no wind-down message either. Other chats stay guarded. To cap what one chat may spend after an override, the user can run
 `/reserve-usage-credit:setup` and set a credit allowance.

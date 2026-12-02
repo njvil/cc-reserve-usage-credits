@@ -18,3 +18,5 @@ First version.
 - `/reserve-usage-credit:setup` picks a source, asks before touching the login, sets the limits
   and shows a live reading.
 - Readings are kept per plan, so a personal and a team plan never share a figure.
+- Flags when the terminal's Claude Code login and the desktop app are on different plans: in
+  setup, in the `status` and `plans` commands, and once a day in a session.

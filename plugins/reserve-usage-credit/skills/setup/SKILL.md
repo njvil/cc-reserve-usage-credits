@@ -44,6 +44,11 @@ exists on the PATH, so say that plainly when it comes up.
    - *Terminal, on a Team or Enterprise plan, or anywhere the two above give nothing:* the login
      source (step 3).
 
+   Then run `... reserve_usage_credit.py plans`. If it says the plans differ, tell the user
+   plainly before going on: terminal sessions here count against a different plan's limits and
+   usage credits than the desktop app shows, and `/login` in a terminal session switches the
+   terminal's plan. If it says the same plan, or that it could not tell, say so in one line.
+
 3. **Login source: ask first.** Before running anything, ask the user (with a question card if
    you have one) and state all of this:
    - It reads the login Claude Code already stored on this computer (the macOS Keychain, or

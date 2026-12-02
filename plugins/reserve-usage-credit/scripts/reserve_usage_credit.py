@@ -17,6 +17,9 @@ As a command:
   reserve_usage_credit.py check               read the Claude Code login once and ask Anthropic for the
                                      plan usage; prints the windows, never the token
   reserve_usage_credit.py login-source on|off turn the login source on or off
+  reserve_usage_credit.py plans               say whether the terminal's Claude Code login and the
+                                     desktop app are on the same plan (exit 0 same, 2 different,
+                                     1 not known); `status` prints the same lines
   reserve_usage_credit.py set warn N   percent at which sessions wind down (saved)
   reserve_usage_credit.py set stop N   percent at which new work is blocked (saved)
   reserve_usage_credit.py set allowance N|off
@@ -303,6 +306,96 @@ def desktop_session():
 def desktop_without_plan():
     """True for a desktop-app session that was not told its plan."""
     return desktop_session() and not os.environ.get("CLAUDE_CODE_ORGANIZATION_UUID")
+
+
+PLAN_SEEN_SECS = 7 * 86400     # how long a plan seen on the other side is still compared
+PLAN_NOTE_SECS = 86400         # how often a session is told the two plans differ
+
+
+def cli_login_plan():
+    """(plan id, plan type) of the login the command-line tool has stored, or (None, None).
+    Claude Code is asked (`claude auth status`), so this script does not open the login; of
+    the answer only the plan's id and type are kept."""
+    import shutil
+    claude = shutil.which("claude")
+    if not claude:
+        return None, None
+    try:
+        told = json.loads(subprocess.run([claude, "auth", "status", "--json"], capture_output=True,
+                                         text=True, timeout=20).stdout)
+    except Exception:
+        return None, None
+    if not isinstance(told, dict) or not (told.get("storedClaudeAiLogin") or told.get("loggedIn")):
+        return None, None
+    org = told.get("storedLoginOrganizationUuid") or told.get("orgId")
+    kind = told.get("subscriptionType")
+    return (str(org) if org else None), (str(kind) if kind else None)
+
+
+def seen(cache, key):
+    """A [plan id, plan type, when] entry of the cache, if it is recent enough to compare."""
+    entry = cache.get(key)
+    if isinstance(entry, list) and len(entry) == 3 and entry[0] and isinstance(entry[2], (int, float)) \
+            and time.time() - entry[2] < PLAN_SEEN_SECS:
+        return entry
+    return None
+
+
+def desktop_plan(cache):
+    """The desktop app's plan: this session's, in a desktop session; else the one a desktop
+    session last recorded."""
+    org = os.environ.get("CLAUDE_CODE_ORGANIZATION_UUID")
+    if desktop_session() and org:
+        return [org, None, time.time()]
+    return seen(cache, "desktop_plan")
+
+
+def note_desktop_plan(cache):
+    """In a desktop session, record its plan (at most hourly) for terminal sessions to compare."""
+    org = os.environ.get("CLAUDE_CODE_ORGANIZATION_UUID")
+    old = seen(cache, "desktop_plan")
+    if desktop_session() and org and not (old and old[0] == org and time.time() - old[2] < 3600):
+        cache["desktop_plan"] = [org, None, time.time()]
+        save_cache(cache)
+
+
+def plans_differ(cache):
+    """True when both plans are known (the terminal login's as last checked) and they differ."""
+    desk, cli = desktop_plan(cache), seen(cache, "cli_plan")
+    return bool(desk and cli and desk[0] != cli[0])
+
+
+def plan_report(cache):
+    """(exit code, lines) comparing the terminal login's plan with the desktop app's.
+    0 the same, 2 different, 1 not known. No plan id is printed."""
+    org, kind = cli_login_plan()
+    if org:
+        cache["cli_plan"] = [org, kind, time.time()]
+        save_cache(cache)
+    desk = desktop_plan(cache)
+    a = f" ({kind} plan)" if kind else ""
+    if not org:
+        return 1, ["Plans: could not tell which plan the terminal's Claude Code login is on "
+                   "(`claude auth status` gave no answer, or there is no stored login)."]
+    if not desk:
+        return 1, [f"Plans: the terminal's Claude Code login{a} is known, the desktop app's plan is not "
+                   "yet. It is recorded the first time a desktop session uses a tool with this "
+                   "plugin on; run this again after that."]
+    if desk[0] == org:
+        return 0, [f"Plans: the terminal's Claude Code login and the desktop app are on the same plan{a}."]
+    age = time.time() - desk[2]
+    when = "" if desktop_session() else f", as last seen {int(age // 3600)}h {int(age % 3600 // 60)}m ago"
+    return 2, [f"Plans differ: the terminal's Claude Code login{a} is on a different plan than the "
+               f"desktop app{when}.",
+               "  Usage in terminal sessions counts against that other plan's limits and usage credits, "
+               "not the ones the desktop app shows. The guard keeps a separate reading for each.",
+               "  To put the terminal on the desktop app's plan, run /login in a terminal session."]
+
+
+def cmd_plans():
+    code, lines = plan_report(load_cache())
+    print("\n".join(lines))
+    return code
 
 
 def session_org(cache):
@@ -788,8 +881,20 @@ def hook_main():
         store_spend(cache, app_spend(hook.get("tool_response")))
         store_reading(cache, "app", app_windows(hook.get("tool_response")))
 
+    note_desktop_plan(cache)
     pct, resets, label, source = current_figure(cache)
     name = limit_name(label)
+
+    if event == "PostToolUse" and (pct is None or pct < WARN) and plans_differ(cache) \
+            and time.time() - cache.get("plan_note_at", 0) >= PLAN_NOTE_SECS:
+        cache["plan_note_at"] = time.time()
+        save_cache(cache)
+        context("PostToolUse", (
+            "reserve-usage-credit: when last checked, the terminal's Claude Code login was on a "
+            "different plan than the desktop app. Usage in terminal sessions counts against that "
+            "other plan's limits and usage credits. Carry on with the task at full scope, and in "
+            "your next reply to the user add one line saying so and that /login in a terminal "
+            "session switches the terminal's plan."))
 
     if event == "UserPromptSubmit" and is_override(hook.get("prompt")):
         sid = session_id(hook)
@@ -947,6 +1052,7 @@ def cmd_status():
               "to different plans).")
     elif login_source_on() and rec.get("error"):
         print(f"Login source problem: {rec['error']}")
+    print("\n".join(plan_report(cache)[1]))
     if pct is None:
         print("Current reading: none (the guard is not watching until a source reports)")
         return 1
@@ -1139,6 +1245,8 @@ def run_command(argv):
         return cmd_check(args)
     if cmd == "login-source":
         return cmd_login_source(args)
+    if cmd == "plans":
+        return cmd_plans()
     if cmd == "set":
         return cmd_set(args)
     if cmd == "statusline-command":

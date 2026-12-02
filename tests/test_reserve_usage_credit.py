@@ -20,6 +20,26 @@ GUARD_ENV = ("RESERVE_USAGE_CREDIT", "RESERVE_USAGE_CREDIT_WARN", "RESERVE_USAGE
              "RESERVE_USAGE_CREDIT_ALLOWANCE", "RESERVE_USAGE_CREDIT_PHRASE", "CLAUDE_CODE_ENTRYPOINT")
 
 
+# A stand-in for the `claude` command, first on PATH for every test, so no test asks the real
+# Claude Code about the real login. It prints what FAKE_AUTH holds, or fails when that is unset.
+FAKE_BIN = tempfile.mkdtemp()
+with open(os.path.join(FAKE_BIN, "fake_claude.py"), "w") as _f:
+    _f.write("import os, sys\nout = os.environ.get('FAKE_AUTH')\n"
+             "if out is None or sys.argv[1:4] != ['auth', 'status', '--json']:\n    sys.exit(1)\nprint(out)\n")
+with open(os.path.join(FAKE_BIN, "claude"), "w") as _f:
+    _f.write('#!/bin/sh\nexec "$FAKE_PY" "$(dirname "$0")/fake_claude.py" "$@"\n')
+os.chmod(os.path.join(FAKE_BIN, "claude"), 0o755)
+with open(os.path.join(FAKE_BIN, "claude.bat"), "w") as _f:
+    _f.write('@"%FAKE_PY%" "%~dp0fake_claude.py" %*\r\n')
+
+
+def auth(org, kind="team"):
+    """What `claude auth status --json` says for a terminal login on plan `org`."""
+    return {"FAKE_AUTH": json.dumps({"loggedIn": True, "storedClaudeAiLogin": True, "email": "someone@example.com",
+                                     "orgId": "something-else", "storedLoginOrganizationUuid": org,
+                                     "subscriptionType": kind})}
+
+
 class Home:
     def __enter__(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -56,8 +76,10 @@ class Home:
     def env(self, env=None, org=ORG):
         e = dict(os.environ, CLAUDE_CONFIG_DIR=self.dir, RESERVE_USAGE_CREDIT_LOGIN_SOURCE="off",
                  CLAUDE_CODE_ORGANIZATION_UUID=org)
-        for k in GUARD_ENV:
+        for k in GUARD_ENV + ("FAKE_AUTH",):
             e.pop(k, None)                                      # set per test, not by the runner
+        e["PATH"] = FAKE_BIN + os.pathsep + e.get("PATH", "")
+        e["FAKE_PY"] = sys.executable
         e.update(env or {})
         if not org:
             e.pop("CLAUDE_CODE_ORGANIZATION_UUID")
@@ -1355,6 +1377,41 @@ def test_check_says_in_words_when_there_is_no_usable_login():
                                          "organizationUuid": ORG}}, f)
         code, out = h.cli("check", env=on)
         assert code == 1 and "stored login expired" in out and TOKEN not in out
+
+
+def test_plans_says_when_the_terminal_login_and_the_desktop_app_are_on_different_plans():
+    with Home() as h:
+        code, out = h.cli("plans", env=dict(DESKTOP, **auth("org-b", "max")))      # desktop is on org-a
+        assert code == 2 and "Plans differ" in out and "max plan" in out and "/login" in out
+        assert "org-b" not in out and "org-a" not in out and "example.com" not in out   # no ids, no email
+        code, out = h.cli("plans", env=dict(DESKTOP, **auth(ORG)))
+        assert code == 0 and "same plan" in out
+        code, out = h.cli("plans", env=DESKTOP)                                    # claude gave no answer
+        assert code == 1 and "could not tell" in out
+
+
+def test_a_terminal_compares_with_the_plan_a_desktop_session_last_recorded():
+    with Home() as h:
+        code, out = h.cli("plans", env=auth("org-b"), org="")
+        assert code == 1 and "desktop app's plan is not" in out                    # no desktop session seen yet
+        h.run("PostToolUse", env=DESKTOP)                                          # a desktop session on org-a
+        code, out = h.cli("plans", env=auth("org-b"), org="")
+        assert code == 2 and "Plans differ" in out and "as last seen 0h 0m ago" in out
+        code, out = h.cli("plans", env=auth(ORG), org="")
+        assert code == 0
+        assert "same plan" in h.cli("status", env=auth(ORG), org="")[1]            # status prints it too
+
+
+def test_a_session_is_told_once_a_day_that_the_plans_differ():
+    with Home() as h:
+        h.fig(40)
+        assert h.run("PostToolUse", env=DESKTOP) is None                           # nothing known to differ
+        h.cli("plans", env=dict(DESKTOP, **auth("org-b")))
+        assert "different plan" in note(h.run("PostToolUse", env=DESKTOP))
+        assert h.run("PostToolUse", env=DESKTOP) is None                           # once, not on every tool
+        h.cli("plans", env=dict(DESKTOP, **auth(ORG)))                             # the terminal logged in again
+        c = json.load(open(h.cache)); c["plan_note_at"] = 0; json.dump(c, open(h.cache, "w"))
+        assert h.run("PostToolUse", env=DESKTOP) is None
 
 
 def test_the_plugins_hook_wiring_runs_the_guard_for_every_event_it_needs():

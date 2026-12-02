@@ -86,6 +86,23 @@ For the status line source, setup adds a `statusLine` entry to your Claude `sett
 and only after you agree. If you already have a status line, setup does not replace it; it
 shows you how to pass the same data to the guard alongside yours.
 
+### When the terminal and the desktop app are on different plans
+
+The command-line tool and the desktop app each keep their own login, so they can be on
+different plans (a personal one and a team one, say). Usage in a terminal session then counts
+against a different plan's limits and usage credits than the ones the desktop app shows, which
+is easy to miss. The guard flags it:
+
+- `/reserve-usage-credit:setup` and the `status` and `plans` commands say whether the two are
+  on the same plan.
+- Once it is known that they differ, a session tells you so once a day.
+
+To learn the terminal login's plan the guard asks Claude Code itself (`claude auth status`); it
+does not open the login for this, and it keeps only the plan's id and type. The desktop app's
+plan is recorded the first time a desktop session uses a tool with the plugin on. Nothing is
+sent anywhere. To put the terminal on the desktop app's plan, run `/login` in a terminal
+session.
+
 ### The login source, plainly
 
 This source is off until you turn it on. To turn it on, run `/reserve-usage-credit:setup` and
@@ -125,8 +142,9 @@ unless `CLAUDE_CONFIG_DIR` is set), readable by your user account only:
 
 - `cache.json`: the latest usage reading for each plan (percent used, reset times, credit
   spend if reported), filed under the plan's organisation id; the ids of chats that were warned
-  or overridden, with the time; and each chat's last reported cost, used for the credit
-  allowance. The chat entries expire by themselves.
+  or overridden, with the time; each chat's last reported cost, used for the credit
+  allowance; and the plan id and type last seen for the terminal login and for the desktop
+  app. The chat entries expire by themselves.
 - `config.json`: your saved choices (the wind-down and stop percents, the credit allowance, the
   phrase and login-source switches).
 - a copy of the script, if you use the status line source, so the status line keeps working
@@ -198,7 +216,7 @@ want changed and it runs the command for you. An environment variable wins over 
 | A file named `off` in the state folder (`reserve-usage-credit/` in the Claude config folder) | | Switches the guard off everywhere. |
 | `RESERVE_USAGE_CREDIT_LOGIN_SOURCE=on` or `off` | | Overrides the saved login-source choice. |
 
-The `set` commands, `status`, `check` and `login-source on|off` belong to the script. From a
+The `set` commands, `status`, `plans`, `check` and `login-source on|off` belong to the script. From a
 copy of this repository you can run them yourself, for example:
 
 ```bash

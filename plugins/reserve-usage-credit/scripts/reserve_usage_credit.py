@@ -566,13 +566,14 @@ def reset_passed(resets):
 
 
 def come_back(resets):
-    """' Type "continue" in this chat after 05:30.' in local time (with the day when it is more
+    """' The limit resets at about 05:30. ...' in local time (with the day when it is more
     than 12 hours away), or ''."""
     ts = reset_ts(resets)
     if ts is None:
         return ""
     fmt = "%H:%M" if ts - time.time() < 12 * 3600 else "%a %d %b %H:%M"
-    return f' Type "continue" in this chat after {time.strftime(fmt, time.localtime(ts + 60))}.'
+    return (f' The limit resets at about {time.strftime(fmt, time.localtime(ts + 60))}. After that, '
+            'send any message in this chat to carry on.')
 
 
 def session_id(hook):

@@ -30,8 +30,11 @@ exists on the PATH, so say that plainly when it comes up.
 ## Steps
 
 1. **See where things stand.** Run `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/reserve_usage_credit.py" status`.
-   If it shows a current reading, tell the user the figure and its source, and ask whether they
-   want to change anything. If not, stop here.
+   If the user's message already names one change (for example "set the credit allowance to 5",
+   "turn the phrase on", "turn the login source off"), go straight to the step that covers it,
+   make that change and report the new `status`. Otherwise, if it shows a current reading, tell
+   the user the figure and its source, and ask whether they want to change anything. If not,
+   stop here.
 
 2. **Work out which sources this session can use**, and tell the user in two or three lines:
    - *Desktop app:* if you have the tool `mcp__ccd_session_mgmt__get_usage`, call it once now. The

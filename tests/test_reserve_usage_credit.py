@@ -4,7 +4,7 @@ Each test runs the script with a throwaway Claude config folder (CLAUDE_CONFIG_D
 source off unless the test turns it on. No test touches the network or a real login: the login
 tests use a made-up credentials file and a stand-in for the HTTP call.
 """
-import contextlib, importlib.util, io, json, os, subprocess, sys, tempfile, time
+import contextlib, importlib.util, io, json, os, re, subprocess, sys, tempfile, time
 from datetime import datetime, timedelta, timezone
 
 G = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "plugins", "reserve-usage-credit",
@@ -208,7 +208,7 @@ def test_block_says_when_to_continue_and_names_credits():
     with Home() as h:
         h.fig(98)
         why = reason(h.run("PreToolUse"))
-        assert 'Type "continue" in this chat after' in why and OVERRIDE in why
+        assert re.search(r"resets at about \d\d:\d\d\.", why) and OVERRIDE in why
         assert "continue anyway" not in why                         # the phrase is off by default
         assert "continue anyway" in reason(h.run("PreToolUse", env=PHRASE_ON))
         assert "usage credits" in why
@@ -387,7 +387,7 @@ def test_weekly_only_plan_is_guarded_on_its_weekly_window():
         out = h.run("PreToolUse")
         assert denied(out) and "Weekly · Big plan limit at 98%" in reason(out)
         day = (datetime.now().astimezone() + timedelta(days=2, hours=5, minutes=1)).strftime("%a %d %b")
-        assert f'"continue" in this chat after {day} ' in reason(out)
+        assert re.search(rf"resets at about {day} \d\d:\d\d\.", reason(out))
 
 
 def test_fullest_window_wins_and_a_reset_window_is_skipped():
@@ -1355,6 +1355,34 @@ def test_check_says_in_words_when_there_is_no_usable_login():
                                          "organizationUuid": ORG}}, f)
         code, out = h.cli("check", env=on)
         assert code == 1 and "stored login expired" in out and TOKEN not in out
+
+
+def test_the_plugins_hook_wiring_runs_the_guard_for_every_event_it_needs():
+    """hooks.json is what Claude Code actually runs: each event must start the real script, in
+    isolated mode, for every tool, and the command as wired must block at the stop percent."""
+    plugin = os.path.join(os.path.dirname(os.path.abspath(G)), "..")
+    with open(os.path.join(plugin, "hooks", "hooks.json")) as f:
+        wired = json.load(f)["hooks"]
+    assert set(wired) == {"PreToolUse", "PostToolUse", "UserPromptSubmit"}
+    for event, groups in wired.items():
+        assert len(groups) == 1 and len(groups[0]["hooks"]) == 1, event
+        if event != "UserPromptSubmit":
+            assert groups[0]["matcher"] == "*", event            # every tool, not a named few
+        hook = groups[0]["hooks"][0]
+        assert hook["type"] == "command" and hook["command"] == "python3", event
+        args = [a.replace("${CLAUDE_PLUGIN_ROOT}", plugin) for a in hook["args"]]
+        assert args[0] == "-I" and len(args) == 2 and os.path.samefile(args[1], G), event
+        with Home() as h:
+            h.fig(98)
+            sent = {"hook_event_name": event, "session_id": "s", "tool_name": "Read", "tool_input": {},
+                    "prompt": "hello"}
+            r = subprocess.run([sys.executable] + args, input=json.dumps(sent), capture_output=True,
+                               text=True, env=h.env())
+            assert r.returncode == 0 and r.stdout.strip(), (event, r.stderr)
+            out = json.loads(r.stdout)
+            assert out["hookSpecificOutput"]["hookEventName"] == event
+            if event == "PreToolUse":
+                assert denied(out)
 
 
 if __name__ == "__main__":

@@ -15,8 +15,8 @@ reset.
 |---|---|
 | Below 90% | Nothing. The guard stays silent. |
 | 90% and above | Claude is told to finish the step it is on, run the checks that settle the work already done, save state and report. |
-| 97% and above | New tool calls are blocked and the turn ends. Saving state (Write, Edit, a one-line `git add` or `git commit`) is still allowed. The message says when the window resets. |
-| You type `/reserve-usage-credit:override` | The guard lifts for that one chat until the window resets, and Claude Code shows a line confirming it. This is how you spend credits on purpose. It has to be your whole message, so quoted text never triggers it, and Claude cannot run the command for you. |
+| 97% and above | New tool calls are blocked and the turn ends. Saving state is still allowed: Write and Edit to your project files, and `git add`, `git commit`, `git status` and `git diff` (chained with `&&` or `;`, after a `cd`, and with a here-document commit message). The message says when the window resets. |
+| You type `/reserve-usage-credit:override` | The guard lifts for that one chat until every limit that is full at that moment has reset, and Claude Code shows a line confirming it. This is how you spend credits on purpose. It has to be your whole message, so quoted text never triggers it. Claude cannot type the command for you, and while blocked it cannot edit the guard's own files or your Claude settings. |
 | The chat spends its credit allowance | If you set one, new work is blocked again once that chat has spent that much in usage credits. Typing the override again allows the same amount again. |
 
 It watches every plan window (5-hour and each weekly one) and acts on the fullest. A reading is
@@ -47,7 +47,7 @@ three sources. The first two need no access to your login.
 | Source | Works where | What it needs |
 |---|---|---|
 | Status line data | Terminal sessions. Claude Code documents this data for Pro, Max and Ultra plans. | A status line command (setup offers to add it). |
-| A `get_usage` tool result | The desktop app, on any plan it reports. | Nothing. The guard records the figure whenever a session calls the tool. |
+| The desktop app's usage tool (`mcp__ccd_session_mgmt__get_usage`) | The desktop app, on any plan it reports. | Nothing. The guard records the figure whenever a session calls the tool. A tool from another server with a similar name is ignored. |
 | Your Claude Code login | Anywhere you are logged in, including Team plans in the terminal. | Your explicit opt-in. Off by default. |
 
 ### The login source, plainly
@@ -79,7 +79,7 @@ The whole plugin is one Python file with no dependencies, so you can read exactl
 
 ## Spending credits on purpose
 
-By default an override has no cap: the chat works until the window resets. To cap it, set
+By default an override has no cap: the chat works until the full limits have reset. To cap it, set
 a credit allowance. It is the amount of usage credits one chat may spend to finish up:
 
 ```bash
@@ -99,7 +99,7 @@ python3 plugins/reserve-usage-credit/scripts/reserve_usage_credit.py set phrase 
 
 After that, typing `continue anyway` as your whole message also lifts the guard. It is off by
 default because it is ordinary English. If Claude asks "two tests fail, continue anyway?" and
-you answer with those words, the guard is lifted for that chat until the window resets, at
+you answer with those words, the guard is lifted for that chat until the next reset, at
 whatever usage level you were at, and the chat can then run into usage credits. The line
 Claude Code shows when an override is accepted is the only warning. `set phrase off` switches
 it back off.
@@ -146,6 +146,11 @@ State lives in `reserve-usage-credit/` inside the Claude config folder (`~/.clau
 ## Limits worth knowing
 
 - With no source set up, the guard does nothing except say so once a day.
+- The guard is a brake for a cooperating session, not a sandbox. Once blocked, a session cannot
+  write to the guard's state folder, its code or your Claude settings files, and cannot run
+  shell commands other than the git ones above. Before that point nothing stops a shell command
+  from changing those files. The allowed git commands run your repository's own git hooks.
+- The state folder and its files are readable by your user account only.
 - Readings from the status line and the `get_usage` tool expire after 10 minutes (an hour for a
   weekly-only plan that is far from its limit). A stale usage reading never blocks anything.
 - The credit allowance uses cost and spend figures no older than 15 minutes, sampled each time

@@ -8,7 +8,7 @@ As a hook (no arguments; reads the hook event on stdin):
   PreToolUse        at >= STOP % denies new work and ends the turn (saving state stays allowed).
   UserPromptSubmit  at >= STOP % adds a note so the model answers briefly without tools; the
                     typed command /reserve-usage-credit:override lifts the guard for that chat
-                    until the window resets (so does the phrase "continue anyway", if switched on).
+                    until every limit that is full has reset (so does the phrase "continue anyway", if switched on).
 
 As a command:
   reserve_usage_credit.py status              what the guard knows now, and from which source
@@ -55,6 +55,7 @@ import copy
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -86,14 +87,15 @@ RESET_TIP = (" If this plan was given a free limit reset, using it refills the l
 # English that can be typed in answer to something else, so it works only once switched on.
 OVERRIDE_COMMAND = "/reserve-usage-credit:override"
 OVERRIDE_TYPED = re.compile(r"\s*" + re.escape(OVERRIDE_COMMAND) + r"\s*", re.I)
-OVERRIDE_PHRASE = re.compile(
-    r"\s*(?:(?:ok|okay|yes|please)[,.!]?\s+)*(?:continue anyway|override (?:the )?guard)[.!]?\s*", re.I)
+OVERRIDE_PHRASE = re.compile(r"\s*continue anyway[.!]?\s*", re.I)
 OVERRIDE_MAX_SECS = 8 * 86400  # an override never outlives a weekly window
 SAVE_STATE_TOOLS = {"Write", "Edit", "NotebookEdit"}
-# One plain git command: no second command, substitution, redirect or --output.
-PLAIN = r"[^;&|<>$`\n\r]"
-SAVE_STATE_BASH = re.compile(
-    rf"\s*(cd {PLAIN}+&&\s*)?git (-C \S+ )?(add|commit|status|diff)\b(?!{PLAIN}*--output){PLAIN}*")
+# The one tool whose result is trusted as a usage reading: the desktop app's own. A tool that
+# merely has a similar name (any MCP server can pick one) is not.
+GET_USAGE_TOOLS = {"mcp__ccd_session_mgmt__get_usage"}
+# A commit message written as a literal here-document (quoted delimiter, so nothing in it expands).
+HEREDOC_MESSAGE = re.compile(r"\"\$\(cat <<'(\w+)'\n(?:.*\n)*?\1\n[ \t]*\)\"")
+SAVE_STATE_GIT = ("add", "commit", "status", "diff")
 SOURCES = (("app", "get_usage tool"), ("sl", "status line"))
 WINDOW_KEYS = {"Claude Code login": "windows", "get_usage tool": "app_windows", "status line": "sl_windows"}
 
@@ -107,12 +109,21 @@ def load_json(path):
         return {}
 
 
+def private(path, mode):
+    try:
+        os.chmod(path, mode)                        # plan ids and spend are nobody else's business
+    except OSError:
+        pass
+
+
 def save_json(path, data):
-    os.makedirs(STATE, exist_ok=True)
+    os.makedirs(STATE, mode=0o700, exist_ok=True)
+    private(STATE, 0o700)
     tmp = f"{path}.{os.getpid()}.tmp"
     try:
         with open(tmp, "w") as f:
             json.dump(data, f)
+        private(tmp, 0o600)
         for attempt in range(4):  # on Windows the swap fails while another process reads the file
             try:
                 os.replace(tmp, path)
@@ -644,14 +655,66 @@ def nudge_due(cache, hook):
     return True
 
 
+def same_or_inside(path, root):
+    path, root = os.path.normcase(os.path.realpath(path)), os.path.normcase(os.path.realpath(root))
+    return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
+
+
+def guards_own_file(hook):
+    """True when a file tool targets this guard's own state, settings or code. While a chat is
+    blocked those writes are the only way left to switch the guard off, so they are not
+    'saving state'."""
+    tool_input = hook.get("tool_input")
+    target = tool_input.get("file_path") or tool_input.get("notebook_path") if isinstance(tool_input, dict) else None
+    if not isinstance(target, str) or not target:
+        return True                                  # no readable target: do not wave it through
+    target = os.path.join(str(hook.get("cwd") or os.getcwd()), os.path.expanduser(target))
+    here = os.path.dirname(os.path.abspath(__file__))
+    roots = [STATE, os.path.join(BASE, "settings.json"), os.path.join(BASE, "settings.local.json")]
+    if os.path.basename(here) == "scripts":          # the plugin's own folder, not the stable copy's
+        roots.append(os.path.dirname(here))
+    return any(same_or_inside(target, root) for root in roots)
+
+
+def plain_git(command):
+    """True for git add/commit/status/diff commands joined by && (an optional cd first): no other
+    command, pipe, redirect, substitution or --output. Quoted text may hold ; or &."""
+    command = HEREDOC_MESSAGE.sub('"message"', str(command))
+    if re.search(r"[$`\n\r]", command):
+        return False
+    try:
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError:
+        return False
+    segments, git_seen = [[]], False
+    for token in tokens:
+        if token in ("&&", ";"):
+            segments.append([])
+        else:
+            segments[-1].append(token)
+    for i, seg in enumerate(segments):
+        if any(set(t) <= set("();<>|&") for t in seg) or any(t.startswith("--output") for t in seg):
+            return False
+        if i == 0 and len(segments) > 1 and len(seg) == 2 and seg[0] == "cd":
+            continue
+        rest = seg[3:] if seg[1:2] == ["-C"] and len(seg) > 3 else seg[1:]
+        if seg[:1] != ["git"] or rest[:1] == [] or rest[0] not in SAVE_STATE_GIT:
+            return False
+        git_seen = True
+    return git_seen
+
+
 def saving_state(hook):
     tool = str(hook.get("tool_name") or "")
-    if tool in SAVE_STATE_TOOLS or tool.endswith("get_usage"):
+    if tool in SAVE_STATE_TOOLS:
+        return not guards_own_file(hook)
+    if tool in GET_USAGE_TOOLS:
         return True
     if tool == "Bash":
         tool_input = hook.get("tool_input")
-        command = tool_input.get("command", "") if isinstance(tool_input, dict) else ""
-        return bool(SAVE_STATE_BASH.fullmatch(str(command)))
+        return plain_git(tool_input.get("command", "") if isinstance(tool_input, dict) else "")
     return False
 
 
@@ -697,6 +760,17 @@ def no_figure(cache, hook, event):
             "one line saying that /reserve-usage-credit:setup turns a source on."))
 
 
+def override_end(cache, source, resets):
+    """When an override typed now ends: once every window that is at or above the stop percent
+    has reset, so a full weekly limit does not block the chat again an hour later. With none
+    that full, the fullest window's reset; with no reading, five hours."""
+    windows = record(cache).get(WINDOW_KEYS.get(source, ""))
+    ends = [reset_ts(w[2]) for w in windows if isinstance(w, list) and len(w) == 3
+            and (number(w[1], 0, 1e6) or 0) >= STOP] if isinstance(windows, list) else []
+    ends = [e for e in ends if e and e > time.time()]
+    return max(ends) if ends else reset_ts(resets) or time.time() + 5 * 3600
+
+
 def hook_main():
     if os.environ.get("RESERVE_USAGE_CREDIT", "").lower() == "off" or os.path.exists(OFF_FILE):
         return
@@ -709,21 +783,21 @@ def hook_main():
     event = hook.get("hook_event_name")
     cache = load_cache()
 
-    if event == "PostToolUse" and str(hook.get("tool_name", "")).endswith("get_usage"):
+    if event == "PostToolUse" and str(hook.get("tool_name", "")) in GET_USAGE_TOOLS:
         store_spend(cache, app_spend(hook.get("tool_response")))
         store_reading(cache, "app", app_windows(hook.get("tool_response")))
 
-    pct, resets, label, _source = current_figure(cache)
+    pct, resets, label, source = current_figure(cache)
     name = limit_name(label)
 
     if event == "UserPromptSubmit" and is_override(hook.get("prompt")):
         sid = session_id(hook)
         part(cache, "overrides")[sid] = {
-            "until": min(reset_ts(resets) or time.time() + 5 * 3600, time.time() + OVERRIDE_MAX_SECS),
+            "until": min(override_end(cache, source, resets), time.time() + OVERRIDE_MAX_SECS),
             "cost": session_cost(cache, sid), "spent": plan_spent(cache)}
         save_cache(cache)
-        accepted = ("reserve-usage-credit: override accepted for this chat only, until the current "
-                    "usage window resets. Work past the limit here may draw on usage credits."
+        accepted = ("reserve-usage-credit: override accepted for this chat only, until every usage "
+                    "limit that is full now has reset. Work past the limit here may draw on usage credits."
                     + allowance_terms(cache))
         # systemMessage is shown to the person by Claude Code itself, so the confirmation does not
         # depend on the model repeating it; the note still tells the model what changed.
@@ -899,11 +973,14 @@ def cmd_statusline(args):
     windows = plan_windows(data.get("rate_limits") if isinstance(data.get("rate_limits"), dict) else None)
     cost = number((data.get("cost") or {}).get("total_cost_usd") if isinstance(data.get("cost"), dict)
                   else None, 0, MAX_ALLOWANCE)
-    if cost is not None and data.get("session_id"):
-        part(cache, "costs")[str(data["session_id"])] = [cost, time.time()]
-        save_cache(cache)
-    if windows:
-        store_reading(cache, "sl", windows)
+    try:                                    # a status line must print even if nothing can be saved
+        if cost is not None and data.get("session_id"):
+            part(cache, "costs")[str(data["session_id"])] = [cost, time.time()]
+            save_cache(cache)
+        if windows:
+            store_reading(cache, "sl", windows)
+    except OSError:
+        pass
     if "--quiet" not in args:
         short = {"5-hour": "5h", "Weekly (all models)": "wk"}
         print(" | ".join(f"{short.get(label, label)} {pct:.0f}%" for label, pct, _ in windows)
@@ -1005,11 +1082,13 @@ def cmd_set(args):
 
 def cmd_statusline_command():
     import shutil
-    os.makedirs(STATE, exist_ok=True)
+    os.makedirs(STATE, mode=0o700, exist_ok=True)
+    private(STATE, 0o700)
     stable = os.path.join(STATE, "reserve_usage_credit.py")
     if os.path.abspath(__file__) != os.path.abspath(stable):
         shutil.copyfile(os.path.abspath(__file__), stable)
-    print(f'python3 "{stable}" statusline')
+    # -I: Python must not load modules from the script's own folder or from PYTHON* variables.
+    print(f'python3 -I "{stable}" statusline')
     return 0
 
 

@@ -12,7 +12,7 @@ override itself; nothing you run grants it, and you must not try to grant it ano
 
 1. Look for a note in this turn that starts "reserve-usage-credit: override accepted".
    - If it is there, begin your reply with one line: the override is accepted for this chat only,
-     until the current usage window resets, and work may now use usage credits. If the note names
+     until every usage limit that is full now has reset, and work may now use usage credits. If the note names
      a credit allowance, say the amount.
    - If it is not there, say plainly that nothing was lifted, and why if you can tell (the guard
      is switched off, or the command was not the whole message). Do not claim an override.

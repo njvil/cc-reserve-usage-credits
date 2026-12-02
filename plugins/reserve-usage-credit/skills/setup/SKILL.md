@@ -34,7 +34,7 @@ exists on the PATH, so say that plainly when it comes up.
    want to change anything. If not, stop here.
 
 2. **Work out which sources this session can use**, and tell the user in two or three lines:
-   - *Desktop app:* if you have a tool whose name ends in `get_usage`, call it once now. The
+   - *Desktop app:* if you have the tool `mcp__ccd_session_mgmt__get_usage`, call it once now. The
      guard records the result by itself. Run `status` again to confirm.
    - *Terminal, on a Pro, Max or Ultra plan:* Claude Code passes plan usage to the status line.
      This is the documented source and needs no login access.

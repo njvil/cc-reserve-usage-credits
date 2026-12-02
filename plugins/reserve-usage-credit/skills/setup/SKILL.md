@@ -152,7 +152,9 @@ exists on the PATH, so say that plainly when it comes up.
 
    If there is still no reading, do not report any of that as working. Say "not guarded yet":
    nothing will be warned about or blocked in this kind of session, and name the one thing
-   that would change that.
+   that would change that. If the only thing missing is the first status line reading, tell
+   the user to send one more message in a terminal session and then ask you to show the
+   status; when they do, run `status` and give them a definite answer, guarded or not.
 
 ## Free limit resets
 

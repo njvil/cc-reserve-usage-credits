@@ -1,4 +1,4 @@
-# reserve-usage-credit
+# cc-reserve-usage-credits
 
 Stop long Claude Code sessions just short of your plan limit, with the work saved, so usage
 credits are only spent on purpose.
@@ -77,18 +77,18 @@ details are under "The login source, plainly".
 2. **Install.**
 
    ```bash
-   claude plugin marketplace add njvil/reserve-usage-credit
+   claude plugin marketplace add njvil/cc-reserve-usage-credits
    ```
 
    ```bash
-   claude plugin install reserve-usage-credit@reserve-usage-credit-marketplace
+   claude plugin install cc-reserve-usage-credits@cc-reserve-usage-credits-marketplace
    ```
 
 3. **Find out which plan you are on,** if you do not know. In a session, `/status` shows the
    account and plan. Together with where you work, it decides how the guard reads your usage:
    see the table under "Will it guard you?" above.
 
-4. **Run setup.** Start a new session and type `/reserve-usage-credit:setup`. It works out the
+4. **Run setup.** Start a new session and type `/cc-reserve-usage-credits:setup`. It works out the
    source with you, asks before it changes any setting or touches the login, lets you keep or
    change the two percents, and finishes by showing a live reading, for example "5-hour plan
    limit at 42%, from the status line". That reading is the sign that the guard is watching.
@@ -104,7 +104,7 @@ details are under "The login source, plainly".
 At the stop percent, Claude's next tool call is refused with a message like this, and the turn
 ends:
 
-> reserve-usage-credit: 5-hour plan limit at 97% (resets in 1h 12m). New work is blocked so
+> cc-reserve-usage-credits: 5-hour plan limit at 97% (resets in 1h 12m). New work is blocked so
 > this session does not run past the limit and into usage credits. Reading files (Read, Grep,
 > Glob) and saving state (Write, Edit, a plain git add or commit) are still allowed; other
 > shell commands, tests included, are not. [...] The limit resets at about 14:30. After that,
@@ -116,7 +116,7 @@ You then have three choices:
 |---|---|
 | Wait for the reset, then send any message in the chat. | Nothing but time. |
 | Use a free limit reset, if your plan was given one (Settings > Usage > Limit resets in Claude on the web, desktop or mobile). | Nothing. |
-| Spend credits on this chat: type `/reserve-usage-credit:override` as your whole message. | Usage credits, for as long as the chat keeps working. |
+| Spend credits on this chat: type `/cc-reserve-usage-credits:override` as your whole message. | Usage credits, for as long as the chat keeps working. |
 
 The rest of this page is reference. Read it when you need it.
 
@@ -127,7 +127,7 @@ The rest of this page is reference. Read it when you need it.
 | Below 90% | No wind-down and no block. The only things the guard may say are listed under "Other notices". |
 | 90% and above | Claude is told to start no new step, finish the one it is on, run the checks that settle the work already done (tests and other commands now, because they are blocked at the stop percent), save state and report. |
 | 97% and above | New work is blocked and the turn ends. Still allowed: the file-reading tools (Read, Grep, Glob, and LS and NotebookRead where they exist); Write, Edit and NotebookEdit; `git add`, `git commit`, `git status` and `git diff`; and the desktop app's usage tool. Everything else is refused, including other shell commands, tests, web access and starting subagents. |
-| You type `/reserve-usage-credit:override` | The guard lifts for that one chat and Claude Code shows a line confirming it. It has to be your whole message, so quoted text never triggers it, and Claude cannot type it for you. |
+| You type `/cc-reserve-usage-credits:override` | The guard lifts for that one chat and Claude Code shows a line confirming it. It has to be your whole message, so quoted text never triggers it, and Claude cannot type it for you. |
 | The chat spends its credit allowance | If you set one, new work is blocked again once that chat has spent that much in usage credits. Typing the override again allows the same amount again. |
 
 The percent is how much of a plan limit is used. The guard watches every limit (the 5-hour one
@@ -180,7 +180,7 @@ at 97%. That is the case when:
 - there is no `python3` command, or the hook fails for any reason. It fails open: the session
   carries on.
 
-To see where a session stands, run `/reserve-usage-credit:setup` and ask for the status. A
+To see where a session stands, run `/cc-reserve-usage-credits:setup` and ask for the status. A
 line reading "Current reading: none. NOT GUARDED" means what it says. With the status line
 source, the status line itself shows the reading (for example `5h 42% | wk 61%`) for as long
 as the guard is watching, unless setup kept a status line of your own, which then shows
@@ -210,7 +210,7 @@ have a status line, setup keeps it: your command still draws the line, and the g
 same data first. The entry then looks like this, with your own command at the end:
 
 ```
-python3 -I "<state folder>/reserve_usage_credit.py" statusline --then 'your-existing-command'
+python3 -I "<state folder>/cc_reserve_usage_credits.py" statusline --then 'your-existing-command'
 ```
 
 ### When the terminal and the desktop app are on different plans
@@ -220,7 +220,7 @@ different plans (a personal one and a team one, say). Usage in a terminal sessio
 against a different plan's limits and usage credits than the ones the desktop app shows, which
 is easy to miss. The guard flags it:
 
-- `/reserve-usage-credit:setup` and the `status` and `plans` commands say whether the two are
+- `/cc-reserve-usage-credits:setup` and the `status` and `plans` commands say whether the two are
   on the same plan.
 - While they differ, a session tells you so once a day. Before it does, it asks Claude Code
   again, so the note stops once you have switched.
@@ -232,7 +232,7 @@ the terminal on the desktop app's plan, run `/login` in a terminal session.
 
 ### The login source, plainly
 
-This source is off until you turn it on. To turn it on, run `/reserve-usage-credit:setup` and
+This source is off until you turn it on. To turn it on, run `/cc-reserve-usage-credits:setup` and
 say you want the login source. Setup tells you what follows, asks for a clear yes, reads the
 login once and shows you the plan limits it got back before it saves the choice. When on, the
 guard:
@@ -257,8 +257,8 @@ Before you opt in, know that:
 
 That address is the one behind `/usage`. Anthropic does not document it publicly, so it may
 change or stop working without notice; if it does, the guard records the failure and falls back
-to the other sources. Turn the source off at any time: run `/reserve-usage-credit:setup` and say you
-want the login source off, or set `RESERVE_USAGE_CREDIT_LOGIN_SOURCE=off` in your environment.
+to the other sources. Turn the source off at any time: run `/cc-reserve-usage-credits:setup` and say you
+want the login source off, or set `CC_RESERVE_USAGE_CREDITS_LOGIN_SOURCE=off` in your environment.
 
 ## What leaves your computer, and what is kept on it
 
@@ -274,7 +274,7 @@ checks whether the two plans still differ; and when you run setup, `status` or `
 that command does is Claude Code's own behaviour, not this plugin's. And, if you asked setup to
 keep an existing status line, your own status line command.
 
-**Kept on disk**, in `reserve-usage-credit/` inside the Claude config folder (`~/.claude`
+**Kept on disk**, in `cc-reserve-usage-credits/` inside the Claude config folder (`~/.claude`
 unless `CLAUDE_CONFIG_DIR` is set). On macOS and Linux the folder is private to your user
 account; on Windows it has the usual permissions of its parent folder.
 
@@ -292,13 +292,13 @@ account; on Windows it has the usual permissions of its parent folder.
 The login itself is never stored there.
 
 The whole plugin is one Python file with no dependencies, so you can read exactly what it does:
-`plugins/reserve-usage-credit/scripts/reserve_usage_credit.py`.
+`plugins/cc-reserve-usage-credits/scripts/cc_reserve_usage_credits.py`.
 
 ## Spending credits on purpose
 
 By default an override has no cap: the chat works for as long as the override lasts. To cap
 it, set a credit allowance. It is the amount of usage credits one chat may spend after an
-override. In a session, run `/reserve-usage-credit:setup` and say what you want, for example
+override. In a session, run `/cc-reserve-usage-credits:setup` and say what you want, for example
 "set the credit allowance to 5". With an allowance set, an override goes like this:
 
 1. You type the override. The chat may now spend up to the allowance in usage credits.
@@ -332,7 +332,7 @@ The line Claude Code shows when an override is accepted is the only warning.
 
 ## Resets
 
-`/reserve-usage-credit:setup` lists every plan window (5-hour, weekly, and model-only weekly
+`/cc-reserve-usage-credits:setup` lists every plan window (5-hour, weekly, and model-only weekly
 limits, which cover one model only) with the local time it resets, so you can decide whether to
 wait or spend.
 
@@ -343,19 +343,19 @@ one, the guard lifts by itself on the next reading.
 
 ## Settings
 
-The way to change a setting after install is `/reserve-usage-credit:setup` in a session: say
+The way to change a setting after install is `/cc-reserve-usage-credits:setup` in a session: say
 what you want changed ("wind down at 85", "set the credit allowance to 5", "show the status")
 and it runs the command for you. An environment variable wins over a saved value.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| Wind-down percent (`set warn N`, or `RESERVE_USAGE_CREDIT_WARN`) | 90 | Percent at which Claude is told to wind down. |
-| Stop percent (`set stop N`, or `RESERVE_USAGE_CREDIT_STOP`) | 97 | Percent at which new work is blocked. The `set` commands refuse a stop percent that is not above the wind-down percent. If environment values give such a pair anyway, the stop percent holds and there is no separate wind-down. |
-| Credit allowance (`set allowance N` or `off`, or `RESERVE_USAGE_CREDIT_ALLOWANCE`) | no cap | Usage credits one chat may spend after an override. |
-| Override phrase (`set phrase on` or `off`, or `RESERVE_USAGE_CREDIT_PHRASE=on`) | off | Whether typing `continue anyway` also lifts the guard. The command `/reserve-usage-credit:override` always does. |
-| `RESERVE_USAGE_CREDIT=off` | | Switches the guard off for that session. |
-| A file named `off` in the state folder (`reserve-usage-credit/` in the Claude config folder) | | Switches the guard off everywhere. |
-| `RESERVE_USAGE_CREDIT_LOGIN_SOURCE=on` or `off` | | Overrides the saved login-source choice. |
+| Wind-down percent (`set warn N`, or `CC_RESERVE_USAGE_CREDITS_WARN`) | 90 | Percent at which Claude is told to wind down. |
+| Stop percent (`set stop N`, or `CC_RESERVE_USAGE_CREDITS_STOP`) | 97 | Percent at which new work is blocked. The `set` commands refuse a stop percent that is not above the wind-down percent. If environment values give such a pair anyway, the stop percent holds and there is no separate wind-down. |
+| Credit allowance (`set allowance N` or `off`, or `CC_RESERVE_USAGE_CREDITS_ALLOWANCE`) | no cap | Usage credits one chat may spend after an override. |
+| Override phrase (`set phrase on` or `off`, or `CC_RESERVE_USAGE_CREDITS_PHRASE=on`) | off | Whether typing `continue anyway` also lifts the guard. The command `/cc-reserve-usage-credits:override` always does. |
+| `CC_RESERVE_USAGE_CREDITS=off` | | Switches the guard off for that session. |
+| A file named `off` in the state folder (`cc-reserve-usage-credits/` in the Claude config folder) | | Switches the guard off everywhere. |
+| `CC_RESERVE_USAGE_CREDITS_LOGIN_SOURCE=on` or `off` | | Overrides the saved login-source choice. |
 
 The names in brackets are commands of the plugin's script, which setup runs for you. So are
 `status` (what is set and the current reading), `plans` (whether the terminal and the desktop
@@ -363,7 +363,7 @@ app are on the same plan), `check` (try the login source once and print the plan
 `login-source on|off`. From a copy of this repository you can run them yourself, for example:
 
 ```bash
-python3 plugins/reserve-usage-credit/scripts/reserve_usage_credit.py status
+python3 plugins/cc-reserve-usage-credits/scripts/cc_reserve_usage_credits.py status
 ```
 
 ## Limits worth knowing
@@ -389,16 +389,16 @@ python3 plugins/reserve-usage-credit/scripts/reserve_usage_credit.py status
 
 ## Turning it off, and uninstalling
 
-- One session: set `RESERVE_USAGE_CREDIT=off` in its environment.
+- One session: set `CC_RESERVE_USAGE_CREDITS=off` in its environment.
 - Everywhere, for now: create an empty file named `off` in the state folder.
 - For good:
 
 ```bash
-claude plugin uninstall reserve-usage-credit@reserve-usage-credit-marketplace
+claude plugin uninstall cc-reserve-usage-credits@cc-reserve-usage-credits-marketplace
 ```
 
 ```bash
-claude plugin marketplace remove reserve-usage-credit-marketplace
+claude plugin marketplace remove cc-reserve-usage-credits-marketplace
 ```
 
 Uninstalling leaves two things behind for you to remove. First, if setup added a `statusLine`
@@ -406,12 +406,12 @@ entry to your Claude `settings.json`, delete that entry (or put your own command
 delete the state folder:
 
 ```bash
-rm -r ~/.claude/reserve-usage-credit
+rm -r ~/.claude/cc-reserve-usage-credits
 ```
 
 ## Problems
 
-Run `/reserve-usage-credit:setup` first: it reports what the guard can see and why not. If that
+Run `/cc-reserve-usage-credits:setup` first: it reports what the guard can see and why not. If that
 does not settle it, open an issue on the repository you installed the plugin from. Include what
 you expected, what happened, your operating system and Python version, and the status report
 (ask setup to "show the full status output") with two lines removed: "Plan record", because
@@ -422,7 +422,7 @@ Never include a login, token or key.
 ## Tests
 
 ```bash
-python3 tests/test_reserve_usage_credit.py
+python3 tests/test_cc_reserve_usage_credits.py
 ```
 
 The tests use a throwaway config folder, a made-up login and a stand-in for the `claude`

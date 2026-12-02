@@ -1,13 +1,13 @@
 {
-  "name": "reserve-usage-credit-marketplace",
+  "name": "cc-reserve-usage-credits-marketplace",
   "description": "A guard for long Claude Code sessions that run near a plan limit: they wind down and save their work before the limit, and usage credits are spent only when you say so.",
   "owner": {
     "name": "njvil"
   },
   "plugins": [
     {
-      "name": "reserve-usage-credit",
-      "source": "./plugins/reserve-usage-credit",
+      "name": "cc-reserve-usage-credits",
+      "source": "./plugins/cc-reserve-usage-credits",
       "description": "Winds long Claude Code sessions down and saves their work before a 5-hour or weekly plan limit, so paid usage credits are spent only on purpose."
     }
   ]

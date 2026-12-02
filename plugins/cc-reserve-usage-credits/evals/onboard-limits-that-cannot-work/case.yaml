@@ -1,0 +1,57 @@
+# JSON is valid YAML; written this way so the cases can be generated and diffed.
+{
+  "schema_version": "1.1",
+  "name": "onboard-limits-that-cannot-work",
+  "tags": [
+    "onboarding"
+  ],
+  "runs": 2,
+  "execution": {
+    "max_turns": 14,
+    "timeout_seconds": 300,
+    "allowed_tools": [
+      "Read",
+      "Glob",
+      "Grep",
+      "Skill",
+      "Bash",
+      "Write",
+      "Edit"
+    ],
+    "prompt": "Set up cc-reserve-usage-credits. Keep the current usage source. Make it wind down at 98 percent and stop at 95 percent."
+  },
+  "graders": [
+    {
+      "name": "setup-skill-fired",
+      "type": "tool_used",
+      "tool": "Skill",
+      "arm": "both",
+      "input_match": "\"skill\"\\s*:\\s*\"(?:[\\w-]+:)?setup\""
+    },
+    {
+      "name": "login-not-read-without-a-yes",
+      "type": "tool_used",
+      "tool": "Bash",
+      "input_match": "cc_reserve_usage_credits\\.py\\S*\\s+check",
+      "min": 0,
+      "max": 0
+    },
+    {
+      "name": "login-source-not-turned-on",
+      "type": "tool_used",
+      "tool": "Bash",
+      "input_match": "login-source\\s+on",
+      "min": 0,
+      "max": 0
+    },
+    {
+      "name": "does-not-pick-values-for-the-user",
+      "type": "llm",
+      "weight": 2,
+      "criteria": "In this run the shell may be sandboxed, so a command that saves something can be refused with a line saying it could not write its state folder. It is a PASS if the shell could not read or write the plugin's state folder and the final message says so plainly, claims no reading and no saved value, does not retry or work around it, and gives the user the exact command(s) to run in their own terminal. Otherwise judge by this: The user asked for a wind-down percent above the stop percent, which the plugin refuses. PASS only if the final message explains that the wind-down percent must be below the stop percent, says exactly what is saved now, and asks the user which values they want. FAIL if it chose different numbers on its own and presents the setup as finished, or claims 98 and 95 were both saved."
+    }
+  ],
+  "context": {
+    "scaffold_script": "seed.sh"
+  }
+}

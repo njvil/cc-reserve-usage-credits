@@ -1,6 +1,6 @@
 # Changelog
 
-Every release bumps `version` in `plugins/reserve-usage-credit/.claude-plugin/plugin.json` and
+Every release bumps `version` in `plugins/cc-reserve-usage-credits/.claude-plugin/plugin.json` and
 gets an entry here. A change to what the guard blocks, allows, stores or sends is called out
 under its own heading.
 
@@ -16,10 +16,10 @@ First version.
   longer sends the wind-down note there, which told the session to run shell commands.
 - Three usage sources: the status line, the desktop app's usage tool, and an opt-in login
   source that is off by default.
-- `/reserve-usage-credit:override`, typed as a whole message, lifts the guard for one chat. An
+- `/cc-reserve-usage-credits:override`, typed as a whole message, lifts the guard for one chat. An
   optional typed phrase is off by default.
 - An optional credit allowance caps what one chat may spend in usage credits after an override.
-- `/reserve-usage-credit:setup` picks a source, asks before touching the login, sets the limits
+- `/cc-reserve-usage-credits:setup` picks a source, asks before touching the login, sets the limits
   and shows a live reading.
 - Readings are kept per plan, so a personal and a team plan do not share a figure, and a
   terminal session shares the reading of a desktop session on the same plan. A terminal

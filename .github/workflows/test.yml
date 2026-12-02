@@ -18,10 +18,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - run: python tests/test_reserve_usage_credit.py
+      - run: python tests/test_cc_reserve_usage_credits.py
   linux-python-3-8:
     runs-on: ubuntu-latest
     container: python:3.8-slim
     steps:
       - uses: actions/checkout@v4
-      - run: python tests/test_reserve_usage_credit.py
+      - run: python tests/test_cc_reserve_usage_credits.py

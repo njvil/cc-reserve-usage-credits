@@ -208,6 +208,7 @@ def part(cache, key):
     return cache[key]
 
 
+WINDOWS = os.name == "nt"
 _BASE = {}       # the cache as this process last read or wrote it
 _FIELDS = []     # names of the fields the usage address last returned with a value
 MISSING = object()
@@ -251,6 +252,12 @@ def take_lock():
             except OSError:
                 pass
             if time.time() > deadline:
+                return None
+            time.sleep(0.01)
+        except PermissionError:
+            # Windows refuses to create a file while the last holder's delete of it is still
+            # settling. That is a held lock, not a folder that cannot be written: wait for it.
+            if not WINDOWS or time.time() > deadline:
                 return None
             time.sleep(0.01)
         except OSError:

@@ -1075,6 +1075,29 @@ def test_writers_at_the_same_time_do_not_lose_an_accepted_override():
         assert [n for n in os.listdir(h.state) if n.endswith((".tmp", ".lock"))] == []
 
 
+def test_on_windows_a_lock_file_that_is_still_being_deleted_is_waited_for_not_skipped():
+    with Home() as h:
+        h.fig(50)
+        with guard(h) as (g, _):
+            real, refused = os.open, []
+
+            def busy(path, flags, *a, **k):
+                if str(path).endswith(".lock") and len(refused) < 3:
+                    refused.append(path)
+                    raise PermissionError(13, "Permission denied")
+                return real(path, flags, *a, **k)
+            os.open = busy
+            try:
+                g.WINDOWS = False
+                assert g.take_lock() is None and len(refused) == 1   # elsewhere: an unwritable folder, do not wait
+                g.WINDOWS = True
+                held = g.take_lock()
+                assert held and len(refused) == 3                    # on Windows: retried until it could be had
+                os.remove(held)
+            finally:
+                os.open = real
+
+
 def test_a_save_keeps_what_another_process_wrote_meanwhile():
     with Home() as h:
         h.fig(50)

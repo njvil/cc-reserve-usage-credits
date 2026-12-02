@@ -473,7 +473,7 @@ def test_status_line_reading_guards_and_prints_a_usage_line():
         assert code == 0 and out.strip() == "5h 98% | wk 20%"
         assert h.read()["sl_pct"] == 98 and h.read()["sl_label"] == "5-hour"
         out = h.run("PreToolUse", "other-session")
-        assert denied(out) and "5-hour plan limit at 98% (resets in 0h 59m)" in reason(out)
+        assert denied(out) and re.search(r"5-hour plan limit at 98% \(resets in 0h 5\dm\)", reason(out))  # a slow run loses minutes
         assert h.run("PreToolUse", org="org-b") is None             # another plan: not its figure
     with Home() as h:
         assert h.cli("statusline", "--quiet", stdin=statusline_input(five=98)) == (0, "")
@@ -976,7 +976,7 @@ def test_status_lists_every_window_with_its_reset_and_the_credit_spend():
         code, out = h.cli("status")
         assert code == 0 and "Weekly · all models plan limit at 58%" in out
         lines = [l.strip() for l in out.splitlines()]
-        assert any(l.startswith("5-hour limit: 15% (resets ") and l.endswith(", in 0h 59m)") for l in lines)
+        assert any(l.startswith("5-hour limit: 15% (resets ") and re.search(r", in 0h 5\dm\)$", l) for l in lines)
         assert any(l.startswith("Weekly · Fable: 40% (resets ") and l.endswith(", in 2d 0h)") for l in lines)
         assert not any(l.startswith("Old") for l in lines)           # a window that already reset
         assert "Usage credits: on, 12.50 USD spent of a 500.00 USD limit" in out

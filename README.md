@@ -19,7 +19,7 @@ plan.
 |---|---|
 | Below 90% | Nothing. The guard stays silent. |
 | 90% and above | Claude is told to finish the step it is on, run the checks that settle the work already done, save state and report. |
-| 97% and above | New tool calls are blocked and the turn ends. Saving state is still allowed: Write and Edit to your project files, and `git add`, `git commit`, `git status` and `git diff` (chained with `&&` or `;`, after a `cd`, and with a here-document commit message). The message says when the limit resets; after that time, any message in the chat carries on. |
+| 97% and above | New tool calls are blocked and the turn ends. Saving state is still allowed: Write and Edit to your project files, and `git add`, `git commit`, `git status` and `git diff` (chained with `&&` or `;`, after a `cd`, and with a here-document commit message). The message says when that limit resets; after that time, any message in the chat carries on, unless another limit is also at the stop percent. |
 | You type `/reserve-usage-credit:override` | The guard lifts for that one chat until every limit that is full at that moment has reset, and Claude Code shows a line confirming it. This is how you spend credits on purpose. It has to be your whole message, so quoted text never triggers it. Claude cannot type the command for you, and while blocked it cannot edit the guard's own files or your Claude settings. |
 | The chat spends its credit allowance | If you set one, new work is blocked again once that chat has spent that much in usage credits. Typing the override again allows the same amount again. |
 
@@ -45,7 +45,11 @@ the limits that were full have reset, or when the chat has spent its credit allo
 You need Python 3.8 or later, reachable as `python3`. There are no other dependencies. If
 there is no `python3` command the hooks cannot start, and the session runs unguarded with no
 warning. This is common on Windows, where Python is often installed as `python` or `py` only;
-Windows has had automated tests only, not a real session.
+Windows has had automated tests only, not a real session. Check first:
+
+```bash
+python3 --version
+```
 
 ```bash
 claude plugin marketplace add njvil/reserve-usage-credit
@@ -75,7 +79,8 @@ Which one applies to you:
 - **Desktop app, any plan:** the usage tool. Setup calls it once and you are done.
 - **Terminal, on a Pro, Max or Ultra plan:** the status line.
 - **Terminal, on a Team or Enterprise plan:** the login source. The status line data is not
-  documented for these plans, so do not count on it.
+  documented for these plans, so do not count on it. If you leave the login source off, or it
+  stops working, terminal sessions on these plans run unguarded.
 
 For the status line source, setup adds a `statusLine` entry to your Claude `settings.json`,
 and only after you agree. If you already have a status line, setup does not replace it; it
@@ -245,8 +250,9 @@ Claude `settings.json` that points into that folder.
 
 Run `/reserve-usage-credit:setup` first: it reports what the guard can see and why not. If that
 does not settle it, open an issue on the repository you installed the plugin from. Include what
-you expected, what happened, your operating system and Python version, and the output of the
-`status` command with the "Plan record" line removed (it holds your plan's organisation id).
+you expected, what happened, your operating system and Python version, and the status report
+(ask setup to "show the full status output") with the "Plan record" line removed, because it
+holds your plan's organisation id.
 Never include a login, token or key.
 
 ## Tests

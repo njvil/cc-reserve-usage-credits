@@ -12,6 +12,8 @@ First version.
   changed. While blocked, a session may still read files (Read, Grep, Glob) and save state
   (Write, Edit, plain git saves); it may not write to the guard's files or to a Claude settings
   file, in the config folder or in a project.
+- After a blocked session reads a file, the guard reminds it that the block still holds. It no
+  longer sends the wind-down note there, which told the session to run shell commands.
 - Three usage sources: the status line, the desktop app's usage tool, and an opt-in login
   source that is off by default.
 - `/reserve-usage-credit:override`, typed as a whole message, lifts the guard for one chat. An

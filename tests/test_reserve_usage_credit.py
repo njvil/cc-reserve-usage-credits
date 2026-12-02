@@ -196,6 +196,10 @@ def test_thresholds():
         assert h.run("PreToolUse", "b2") is None
         h.fig(98)
         assert denied(h.run("PreToolUse", "b3"))
+        # Past the stop percent, the note after an allowed read is not the wind-down one, which
+        # tells the session to run shell commands while it still can.
+        after = note(h.run("PostToolUse", "b3", tool="Read"))
+        assert "still blocked" in after and "Wind down" not in after
         assert "blocked" in note(h.run("UserPromptSubmit", "b3", prompt="hi"))
 
 
@@ -1451,7 +1455,7 @@ def test_a_wind_down_percent_at_or_above_the_stop_percent_gives_no_separate_wind
     with Home() as h:
         h.fig(96)
         assert denied(h.run("PreToolUse", env=wrong))                              # the stop percent holds
-        assert "Wind down" in note(h.run("PostToolUse", env=wrong))                # and the session is told
+        assert "still blocked" in note(h.run("PostToolUse", env=wrong))            # and the session is told
         out = h.cli("status", env=wrong)[1]
         assert "block new work at 95%" in out and "no separate" in out and "99%" not in out
 

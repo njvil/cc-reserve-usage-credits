@@ -987,6 +987,17 @@ def hook_main():
             },
         })
 
+    if event == "PostToolUse" and pct >= STOP:
+        # Past the stop percent the wind-down note below would say "run shell commands now",
+        # against the block. A blocked session that reads a file is told the block still holds.
+        if nudge_due(cache, hook):
+            context("PostToolUse", (
+                f"reserve-usage-credit: {name} at {pct:.0f}%{when}; new work is still blocked. "
+                f"{STILL_ALLOWED}. Do not try a shell command and do not use the reading tools to do "
+                "new work in its place. Check what is already done, save it, report where things "
+                f"stand and what you could not check, and end the turn.{come_back(resets)}"))
+        return
+
     if event == "PostToolUse" and pct >= WARN and nudge_due(cache, hook):
         context("PostToolUse", (
             f"reserve-usage-credit: {name} at {pct:.0f}%{when}. Wind down: start no new step, but "

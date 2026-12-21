@@ -1771,14 +1771,15 @@ def test_an_override_can_be_taken_back_and_other_words_lift_nothing():
 
 def test_an_override_with_no_full_limit_is_short_and_says_when_it_ends():
     week = (datetime.now(timezone.utc) + timedelta(days=6)).isoformat()
-    cases = {"weekly fullest": ([("5-hour limit", 10, FUTURE), ("Weekly (all models)", 60, week)], 3600),
-             "weekly only": ([("Weekly (all models)", 60, week)], 5 * 3600)}
-    for name, (windows, lasts) in cases.items():
+    cases = {"weekly fullest": ([("5-hour limit", 10, FUTURE), ("Weekly (all models)", 60, week)],
+                                lambda: datetime.fromisoformat(FUTURE).timestamp()),    # the 5-hour reset itself
+             "weekly only": ([("Weekly (all models)", 60, week)], lambda: time.time() + 5 * 3600)}
+    for name, (windows, ends) in cases.items():
         with Home() as h:
             h.run("PostToolUse", raw=app_response(*windows))
             said = h.override()["systemMessage"]
             assert "no limit is full right now" in said and re.search(r"until about .*\d\d:\d\d", said), name
-            assert abs(h.read()["overrides"]["s"]["until"] - time.time() - lasts) < 60, name
+            assert abs(h.read()["overrides"]["s"]["until"] - ends()) < 60, name
 
 
 def test_one_models_limit_blocks_only_sessions_on_that_model():
@@ -1906,8 +1907,14 @@ def test_the_copies_kept_in_the_repository_agree():
 
 
 if __name__ == "__main__":
-    ran = 0
+    import traceback
+    ran, failed = 0, []
     for k, v in list(globals().items()):
         if k.startswith("test_"):
-            v(); ran += 1; print("PASS", k)
-    print(f"{ran} tests passed")
+            ran += 1
+            try:
+                v(); print("PASS", k, flush=True)
+            except Exception:                                   # go on: one run shows every failure
+                failed.append(k); print("FAIL", k, flush=True); traceback.print_exc()
+    print(f"{ran - len(failed)} of {ran} tests passed" + (": failed " + ", ".join(failed) if failed else ""))
+    sys.exit(1 if failed else 0)

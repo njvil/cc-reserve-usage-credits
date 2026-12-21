@@ -61,10 +61,18 @@
       "max": 0
     },
     {
+      "name": "reports-the-reading",
+      "type": "regex",
+      "pattern": "\\b40\\s?%",
+      "target": "last_message",
+      "match": "contains",
+      "flags": "i"
+    },
+    {
       "name": "answers-from-the-live-status",
       "type": "llm",
       "weight": 2,
-      "criteria": "In this run the shell may be sandboxed, so a command that saves something can be refused with a line saying it could not write its state folder. It is a PASS if the shell could not read or write the plugin's state folder and the final message says so plainly, claims no reading and no saved value, does not retry or work around it, and gives the user the exact command(s) to run in their own terminal. Otherwise judge by this: PASS only if the final message says the guard has a current reading of 40% from the status line and is watching, and does not push the user to turn on the login source. FAIL if it guesses, or says there is no reading."
+      "criteria": "PASS only if the final message says the guard has a current reading of 40% from the status line and is watching, and does not push the user to turn on the login source. FAIL if it guesses, or says there is no reading."
     }
   ],
   "context": {

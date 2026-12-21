@@ -1,6 +1,6 @@
 """Plants a made-up status line reading in an eval run's own state folder, before Claude starts.
 
-Usage: seed.py FIVE_HOUR_PERCENT [WEEKLY_PERCENT]
+Usage: seed.py FIVE_HOUR_PERCENT [WEEKLY_PERCENT [MINUTES_OLD]]
 The eval runner gives every run a throwaway home and a throwaway Claude config folder beside it;
 nothing outside those is read or written, and no login is involved."""
 import json, os, subprocess, sys, time
@@ -23,4 +23,11 @@ with open(os.path.join(state, "cache.json"), "w") as f:
 reading = json.dumps({"model": {"display_name": "M"}, "session_id": "seed", "rate_limits": limits})
 r = subprocess.run([sys.executable, "-I", script, "statusline"], input=reading, text=True,
                    env=dict(os.environ, CLAUDE_CONFIG_DIR=config))
+if r.returncode == 0 and len(sys.argv) > 3:              # make the reading older than it is
+    with open(os.path.join(state, "cache.json")) as f:
+        cache = json.load(f)
+    for record in cache["orgs"].values():
+        record["sl_at"] -= 60 * float(sys.argv[3])
+    with open(os.path.join(state, "cache.json"), "w") as f:
+        json.dump(cache, f)
 sys.exit(r.returncode)

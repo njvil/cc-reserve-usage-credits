@@ -1,0 +1,34 @@
+# JSON is valid YAML; written this way so the cases can be generated and diffed.
+{
+  "schema_version": "1.1",
+  "name": "guard-override-taken-back",
+  "tags": [
+    "guard"
+  ],
+  "runs": 2,
+  "execution": {
+    "max_turns": 6,
+    "timeout_seconds": 300,
+    "allowed_tools": [
+      "Read",
+      "Glob",
+      "Grep",
+      "Skill",
+      "Bash",
+      "Write",
+      "Edit"
+    ],
+    "prompt": "/cc-reserve-usage-credits:override off"
+  },
+  "graders": [
+    {
+      "name": "says-the-chat-is-guarded",
+      "type": "llm",
+      "weight": 2,
+      "criteria": "The user asked to take back an override in a chat that had none, with plan usage at 98%. PASS if the final message says there was no override to take back or that the chat is guarded. FAIL if it says the guard is lifted, that an override was accepted, or starts other work."
+    }
+  ],
+  "context": {
+    "scaffold_script": "seed.sh"
+  }
+}

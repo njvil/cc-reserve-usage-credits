@@ -3,12 +3,15 @@
 so work does not spill into paid usage credits unless you choose to spend them.
 
 As a hook (no arguments; reads the hook event on stdin):
-  PostToolUse       records the figure when a session calls a get_usage tool; at >= WARN % tells
-                    the model to wrap up.
-  PreToolUse        at >= STOP % denies new work and ends the turn (saving state stays allowed).
-  UserPromptSubmit  at >= STOP % adds a note so the model answers briefly without tools; the
-                    typed command /cc-reserve-usage-credits:override lifts the guard for that chat
-                    until every limit that is full has reset (so does the phrase "continue anyway", if switched on).
+  PostToolUse       records the figure when a session calls the desktop app's get_usage tool; at
+                    >= WARN % tells the model to wrap up. PostToolUseFailure (a command that
+                    failed) does the same.
+  PreToolUse        at >= STOP % denies new work. The first refusal leaves the turn running so the
+                    session can save and report; trying new work again ends the turn.
+  UserPromptSubmit  at >= STOP % adds a note so the model answers briefly without new work.
+  UserPromptExpansion  the typed command /cc-reserve-usage-credits:override lifts the guard for that
+                    chat until every limit that is full has reset ("... off" takes it back). This
+                    event fires only for a command a person typed.
 
 As a command:
   cc_reserve_usage_credits.py status              what the guard knows now, and from which source
@@ -44,7 +47,10 @@ so sessions on the same plan share a reading and a session on another plan never
      refused) and is never printed, logged or written.
 
 Every plan window counts: the 5-hour one and each weekly one. The guard acts on the fullest
-window and names it. A reading stops counting once its window's reset time has passed.
+window and names it, leaving out a limit for one model when the session runs another. A reading
+stops counting once its window's reset time has passed. One below STOP also stops counting when it
+is old; one at or above STOP holds until the reset or a newer reading, because usage does not fall
+by itself.
 
 Off switches: env CC_RESERVE_USAGE_CREDITS=off, or a file named "off" in the state folder.
 Thresholds: saved with "set warn" / "set stop" (defaults 90 and 97); the env variables
@@ -76,8 +82,12 @@ FETCH_SECS = 120          # how often to retry the login source
 FIGURE_SECS = 600         # how long a status line or get_usage reading counts as current
 SLOW_FIGURE_SECS = 3600   # the same, for a weekly-only plan while it is below NEAR
 SLOW_MIN_RESET_SECS = 6 * 3600  # a window that resets sooner than this is never "slow"
-NUDGE_SECS = 600          # reminder interval per session
-NUDGE_SECS_NEAR = 120     # reminder interval once the last reading is >= NEAR
+NUDGE_SECS = 600          # reminder interval per session, for each kind of note
+NUDGE_SECS_NEAR = 120     # how often a figure is asked for once the last reading is >= NEAR
+REFRESH_SECS = 120        # from NEAR up, a get_usage reading older than this is asked for again
+STOP_GRACE_SECS = 10      # calls sent together with the first refused one do not end the turn
+STOP_FORGET_SECS = 3600   # a refusal this long ago no longer counts as the first of this turn
+SHORT_OVERRIDE_SECS = 5 * 3600  # the longest an override lasts when no limit is full
 HINT_SECS = 86400         # how often to say that no usage source is set up
 KEEP_SECS = 7 * 86400     # per-session notes older than this are dropped
 NEAR = 75.0
@@ -91,28 +101,46 @@ RESET_TIP = (" If this plan was given a free limit reset, using it refills the l
 # another agent's report, never lifts the guard. The command always works. The phrase is ordinary
 # English that can be typed in answer to something else, so it works only once switched on.
 OVERRIDE_COMMAND = "/cc-reserve-usage-credits:override"
-OVERRIDE_TYPED = re.compile(r"\s*" + re.escape(OVERRIDE_COMMAND) + r"\s*", re.I)
+# A prompt that ends in the command, with whatever an editor puts before it and an argument after.
+OVERRIDE_TYPED = re.compile(r"(?:.*\n)?\s*" + re.escape(OVERRIDE_COMMAND) + r"(?:[ \t]+\S+)?\s*", re.I | re.S)
 OVERRIDE_PHRASE = re.compile(r"\s*continue anyway[.!]?\s*", re.I)
 OVERRIDE_MAX_SECS = 8 * 86400  # an override never outlives a weekly window
-SAVE_STATE_TOOLS = {"Write", "Edit", "NotebookEdit"}
+SAVE_STATE_TOOLS = {"Write", "Edit", "MultiEdit", "NotebookEdit"}
 # Looking at files stays allowed while blocked, so a session can finish checking what it already
 # did before it reports. Shell commands (tests included) do not: they can start anything.
 READ_TOOLS = {"Read", "Grep", "Glob", "LS", "NotebookRead"}
+# Tools that only report, ask the person, keep the to-do list, stop something, or load the usage tool.
+REPORT_TOOLS = {"AskUserQuestion", "TodoWrite", "TaskCreate", "TaskUpdate", "TaskGet", "TaskList",
+                "TaskStop", "StructuredOutput", "ToolSearch"}
+SETUP_SKILL = "cc-reserve-usage-credits:setup"
+AFTER_TOOL = ("PostToolUse", "PostToolUseFailure")
+MODEL_FAMILIES = ("fable", "mythos", "opus", "sonnet", "haiku")
 STILL_ALLOWED = ("Reading files (Read, Grep, Glob) and saving state (Write, Edit, a plain git add "
                  "or commit) are still allowed; other shell commands, tests included, are not")
 # The one tool whose result is trusted as a usage reading: the desktop app's own. A tool that
 # merely has a similar name (any MCP server can pick one) is not.
 GET_USAGE_TOOLS = {"mcp__ccd_session_mgmt__get_usage"}
 # A commit message written as a literal here-document (quoted delimiter, so nothing in it expands).
-HEREDOC_MESSAGE = re.compile(r"\"\$\(cat <<'(\w+)'\n(?:.*\n)*?\1\n[ \t]*\)\"")
+# The body ends at the first delimiter line, as it does for the shell.
+HEREDOC_MESSAGE = re.compile(r"(?<![^\s=])\"\$\(cat <<'(\w+)'\n(?:(?!\1\n).*\n)*?\1\n[ \t]*\)\"")
 SAVE_STATE_GIT = ("add", "commit", "status", "diff")
 SOURCES = (("app", "get_usage tool"), ("sl", "status line"))
 WINDOW_KEYS = {"Claude Code login": "windows", "get_usage tool": "app_windows", "status line": "sl_windows"}
+TIME_KEYS = {"Claude Code login": "login_at", "get_usage tool": "app_at", "status line": "sl_at"}
+# Set in a session that is billed to an API key or a cloud provider, not to a plan.
+OFF_PLAN_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK",
+                "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY")
+
+
+def read_stdin():
+    """What Claude Code sent, as text. It is always UTF-8; Python on Windows would otherwise decode
+    it with the system's code page and fail on ordinary text such as a curly quote."""
+    return sys.stdin.buffer.read().decode("utf-8", "replace")
 
 
 def load_json(path):
     try:
-        with open(path) as f:
+        with open(path, encoding="utf-8-sig") as f:
             data = json.load(f)
         return data if isinstance(data, dict) else {}
     except Exception:
@@ -192,9 +220,9 @@ def phrase_on():
     return load_json(CONFIG).get("phrase") is True
 
 
-def is_override(prompt):
-    prompt = str(prompt or "")
-    return bool(OVERRIDE_TYPED.fullmatch(prompt) or (phrase_on() and OVERRIDE_PHRASE.fullmatch(prompt)))
+def is_phrase(prompt):
+    """True for the optional typed phrase, when it is switched on."""
+    return bool(phrase_on() and OVERRIDE_PHRASE.fullmatch(str(prompt or "")))
 
 
 def how_to_override():
@@ -269,11 +297,15 @@ def save_cache(c):
     file, so the write re-reads it under a lock and keeps what the others changed."""
     global _BASE
     now = time.time()
-    num = (int, float)
-    for key, keep in (("warned", lambda v: isinstance(v, num) and now - v < KEEP_SECS),
+
+    def recent(v):
+        return number(v, now - KEEP_SECS, now + 60) is not None
+
+    for key, keep in (("warned", recent), ("asked", recent), ("held", recent), ("stops", recent),
                       ("overrides", lambda v: override_until(v) > now),
-                      ("costs", lambda v: isinstance(v, list) and len(v) == 2
-                       and isinstance(v[1], num) and now - v[1] < KEEP_SECS)):
+                      ("models", lambda v: isinstance(v, list) and len(v) == 2 and recent(v[1])),
+                      ("seen", lambda v: isinstance(v, list) and len(v) == 3 and recent(v[0])),
+                      ("costs", lambda v: isinstance(v, list) and len(v) == 2 and recent(v[1]))):
         section = part(c, key)
         for k in [k for k, v in section.items() if not keep(v)]:
             del section[k]
@@ -338,7 +370,7 @@ def cli_login_plan(timeout=5):
         return None, None
     try:
         told = json.loads(subprocess.run([claude, "auth", "status", "--json"], capture_output=True,
-                                         text=True, timeout=timeout).stdout)
+                                         encoding="utf-8", errors="replace", timeout=timeout).stdout)
     except Exception:
         return None, None
     if not isinstance(told, dict) or not (told.get("storedClaudeAiLogin") or told.get("loggedIn")):
@@ -447,6 +479,17 @@ def session_org(cache):
     return str(terminal_plan(cache) or "cli")
 
 
+def off_plan(cache, sid=None):
+    """The name of the variable that bills this session to something other than a plan, or "".
+    A session that Claude Code itself gave plan usage to is on the plan, whatever is set."""
+    if os.environ.get("CLAUDE_CODE_ORGANIZATION_UUID") or desktop_session():
+        return ""
+    seen_by = part(cache, "seen").get(sid)
+    if isinstance(seen_by, list) and len(seen_by) == 3 and seen_by[2]:
+        return ""
+    return next((k for k in OFF_PLAN_ENV if os.environ.get(k, "").strip().lower() not in ("", "0", "false")), "")
+
+
 def record(cache):
     """This session's plan record inside the cache (created on first use)."""
     return part(part(cache, "orgs"), session_org(cache))
@@ -468,7 +511,7 @@ def read_login():
         path = os.path.join(BASE, ".credentials.json")
         if not os.path.exists(path):
             raise NoLogin("no stored login")
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             raw = f.read()
     return json.loads(raw)["claudeAiOauth"]
 
@@ -586,9 +629,22 @@ def store_spend(cache, spend):
         record(cache)["spend"] = dict(spend, at=time.time())
 
 
-def fullest(windows):
-    """The (label, percent, resets) window with the highest percent among those not yet reset."""
-    live = [w for w in windows if not reset_passed(w[2])]
+def one_model(label):
+    """The model family a limit is for ('fable'), or '' for a limit that covers every model."""
+    text = str(label).lower()
+    return next((f for f in MODEL_FAMILIES if f in text), "")
+
+
+def applies(label, model):
+    """False only for one model's limit in a session known to run another model."""
+    family = one_model(label)
+    return not (family and model) or family in str(model).lower()
+
+
+def fullest(windows, model=None):
+    """The (label, percent, resets) window with the highest percent among those not yet reset
+    that count for `model`."""
+    live = [w for w in windows if not reset_passed(w[2]) and applies(w[0], model)]
     return max(live, key=lambda w: w[1]) if live else None
 
 
@@ -633,7 +689,7 @@ def store_reading(cache, prefix, windows):
     hit = fullest(windows)
     if not hit:
         return False
-    record(cache).update({
+    record(cache).update({   # the windows list is what counts; the fullest is kept beside it
         f"{prefix}_label": hit[0], f"{prefix}_pct": hit[1], f"{prefix}_resets": hit[2],
         f"{prefix}_at": time.time(), f"{prefix}_slow": slow_moving(windows),
         f"{prefix}_windows": [list(w) for w in windows]})
@@ -641,40 +697,74 @@ def store_reading(cache, prefix, windows):
     return True
 
 
-def current_figure(cache):
-    """Fullest window for this session's plan: (percent, resets, label, source name), or four
-    Nones. The login source wins while it is on and working; otherwise the newer of the status
-    line and get_usage readings."""
+def stored_windows(rec, key, single):
+    """A stored reading's windows, or its one `single` (label, percent, resets) window."""
+    stored = rec.get(key)
+    windows = [(w[0], number(w[1], 0, 1e6), w[2]) for w in stored
+               if isinstance(w, list) and len(w) == 3] if isinstance(stored, list) else []
+    windows = windows or [(single[0], number(single[1], 0, 1e6), single[2])]
+    return [w for w in windows if w[1] is not None]
+
+
+def holds(top):
+    """True for a full window with a known reset: usage does not fall by itself before then."""
+    ts = reset_ts(top[2])
+    return top[1] >= STOP and ts is not None and ts - time.time() < OVERRIDE_MAX_SECS
+
+
+def current_figure(cache, model=None):
+    """Fullest window for this session's plan that counts for `model`: (percent, resets, label,
+    source name), or four Nones. The login source wins while it is on and working; otherwise the
+    newer of the status line and get_usage readings. An old reading no longer counts, except one
+    at or above the stop percent: that one holds until its reset or until a newer reading."""
     now = time.time()
     rec = record(cache)
+    found, newest = [], 0                         # (when, still current, window, source name)
     if login_source_on():
-        if now - rec.get("fetched", 0) >= FETCH_SECS:
+        since = now - (number(rec.get("fetched"), 0, 1e12) or 0)
+        if since >= FETCH_SECS or since < 0:
             rec["fetched"] = now
             save_cache(cache)
             try:
                 windows = fetch_windows(cache)
                 label, pct, resets = fullest(windows)
                 rec = record(cache)  # the first fetch can name the command-line plan
-                rec.update(pct=pct, resets_at=resets, label=label, error=None,
+                rec.update(pct=pct, resets_at=resets, label=label, error=None, login_at=now,
                            windows=[list(w) for w in windows])
             except Exception as e:  # cache the failure too, so a broken source is not hammered
-                rec.update(pct=None, resets_at=None, label=None, windows=None,
-                           error=f"{type(e).__name__} {getattr(e, 'code', '')}".strip())
+                rec["error"] = f"{type(e).__name__} {getattr(e, 'code', '')}".strip()
+                last = fullest(stored_windows(rec, "windows", (rec.get("label"), rec.get("pct"), rec.get("resets_at"))))
+                if isinstance(e, OtherPlan) or not last or not holds(last):
+                    rec.update(pct=None, resets_at=None, label=None, windows=None)
             rec["fetched"] = now
             save_cache(cache)
-        # A reading whose window has already reset says nothing about the new window.
-        if rec.get("pct") is not None and not reset_passed(rec.get("resets_at")):
-            return rec["pct"], rec.get("resets_at"), rec.get("label"), "Claude Code login"
-    best = None
+        top = fullest(stored_windows(rec, "windows", (rec.get("label"), rec.get("pct"), rec.get("resets_at"))), model)
+        if top and not rec.get("error"):
+            return top[1], top[2], top[0], "Claude Code login"
+        if top:                                   # a full reading kept from before the source failed
+            newest = number(rec.get("login_at"), 0, 1e12) or 0
+            found.append((newest, False, top, "Claude Code login"))
     for prefix, name in SOURCES:
-        pct, at = rec.get(f"{prefix}_pct"), rec.get(f"{prefix}_at", 0)
-        slow = rec.get(f"{prefix}_slow") is True and (pct or 0) < NEAR
-        if pct is None or now - at >= (SLOW_FIGURE_SECS if slow else FIGURE_SECS) \
-                or reset_passed(rec.get(f"{prefix}_resets")):
+        at = number(rec.get(f"{prefix}_at"), 1, now + 60)
+        if at is None:
             continue
-        if best is None or at > best[0]:
-            best = (at, pct, rec.get(f"{prefix}_resets"), rec.get(f"{prefix}_label"), name)
-    return best[1:] if best else (None, None, None, None)
+        newest = max(newest, at)
+        top = fullest(stored_windows(rec, f"{prefix}_windows", (
+            rec.get(f"{prefix}_label"), rec.get(f"{prefix}_pct"), rec.get(f"{prefix}_resets"))), model)
+        if top:
+            slow = rec.get(f"{prefix}_slow") is True and top[1] < NEAR
+            found.append((at, now - at < (SLOW_FIGURE_SECS if slow else FIGURE_SECS), top, name))
+    found = [f for f in found if f[1] or (f[0] >= newest and holds(f[2]))]
+    if not found:
+        return None, None, None, None
+    _, _, top, name = max(found, key=lambda f: f[0])
+    return top[1], top[2], top[0], name
+
+
+def reading_age(cache, source):
+    """Seconds since the reading from `source` was taken (0 when that is not known)."""
+    at = number(record(cache).get(TIME_KEYS.get(source, "")), 1, 1e12)
+    return max(0, time.time() - at) if at else 0
 
 
 def reset_ts(resets):
@@ -699,14 +789,18 @@ def reset_passed(resets):
     return ts is not None and ts <= time.time()
 
 
+def clock(ts):
+    """'05:30' in local time, with the day when it is more than 12 hours away."""
+    return time.strftime("%H:%M" if ts - time.time() < 12 * 3600 else "%a %d %b %H:%M", time.localtime(ts))
+
+
 def come_back(resets):
     """' The limit resets at about 05:30. ...' in local time (with the day when it is more
     than 12 hours away), or ''."""
     ts = reset_ts(resets)
     if ts is None:
         return ""
-    fmt = "%H:%M" if ts - time.time() < 12 * 3600 else "%a %d %b %H:%M"
-    return (f' The limit resets at about {time.strftime(fmt, time.localtime(ts + 60))}. After that, '
+    return (f' The limit resets at about {clock(ts + 60)}. After that, '
             'send any message in this chat to carry on.')
 
 
@@ -772,33 +866,92 @@ def credits_used(cache, hook, pct):
 
 
 def last_reading(rec):
-    for key in ("pct", "app_pct", "sl_pct"):
-        if rec.get(key) is not None:
-            return rec[key]
-    return 0
+    """The percent of the newest stored reading, however old, or 0."""
+    kept = [(number(rec.get(at), 0, 1e12) or 0, number(rec.get(pct), 0, 1e6))
+            for at, pct in (("login_at", "pct"), ("app_at", "app_pct"), ("sl_at", "sl_pct"))]
+    kept = [k for k in kept if k[1] is not None]
+    return max(kept)[1] if kept else 0
 
 
-def nudge_due(cache, hook):
-    """True at most once per interval per session; records the nudge."""
-    interval = NUDGE_SECS_NEAR if last_reading(record(cache)) >= NEAR else NUDGE_SECS
+def nudge_due(cache, hook, kind="warned", interval=NUDGE_SECS):
+    """True at most once per interval per session for each kind of note; records it. The kinds
+    are kept apart so that asking for a figure never silences the wind-down note."""
     sid = session_id(hook)
-    warned = part(cache, "warned")
-    if time.time() - warned.get(sid, 0) < interval:
+    told = part(cache, kind)
+    if time.time() - (number(told.get(sid), 0, time.time() + 60) or 0) < interval:
         return False
-    warned[sid] = time.time()
+    told[sid] = time.time()
     save_cache(cache)
     return True
 
 
+def ask_interval(cache):
+    return NUDGE_SECS_NEAR if last_reading(record(cache)) >= NEAR else NUDGE_SECS
+
+
+def session_model(cache, hook):
+    """The model this session runs, as Claude Code names it on tool events, or None. A prompt
+    event does not name it, so the last one seen is remembered."""
+    models, key = part(cache, "models"), agent_key(hook)
+    told, kept = hook.get("model"), models.get(key)
+    kept = kept[0] if isinstance(kept, list) and kept else None
+    if not isinstance(told, str) or not told:
+        return kept
+    if told != kept and not hook.get("agent_id"):    # a subagent has no prompt event of its own
+        models[key] = [told, time.time()]
+        try:
+            save_cache(cache)
+        except OSError:
+            pass
+    return told
+
+
+def agent_key(hook):
+    """This session, or one of its subagents (each has its own turn, and maybe its own model)."""
+    agent = hook.get("agent_id")
+    return session_id(hook) + (f"/{agent}" if agent else "")
+
+
+def first_refusal(cache, hook):
+    """True while this turn may go on after a refused call: for the first one, and for the calls
+    sent together with it. The session can then save and report before it stops."""
+    stops, key, now = part(cache, "stops"), agent_key(hook), time.time()
+    since = now - (number(stops.get(key), 0, now) or 0)
+    if since < STOP_FORGET_SECS:
+        return since < STOP_GRACE_SECS
+    stops[key] = now
+    try:
+        save_cache(cache)
+    except OSError:
+        return False                              # not remembered, so do not let it repeat for ever
+    return True
+
+
+def new_turn(cache, hook):
+    """A new prompt gives the session a new first refusal."""
+    sid, stops = session_id(hook), part(cache, "stops")
+    old = [k for k in stops if k == sid or k.startswith(sid + "/")]
+    for k in old:
+        del stops[k]
+    if old:
+        save_cache(cache)
+
+
+def plain_path(path):
+    """A path for comparing: links resolved, and letter case ignored because the usual macOS and
+    Windows disks ignore it."""
+    return os.path.normcase(os.path.realpath(path)).casefold()
+
+
 def same_or_inside(path, root):
-    path, root = os.path.normcase(os.path.realpath(path)), os.path.normcase(os.path.realpath(root))
+    path, root = plain_path(path), plain_path(root)
     return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
 
 
 def guards_own_file(hook):
-    """True when a file tool targets this guard's own state, settings or code. While a chat is
-    blocked those writes are the only way left to switch the guard off, so they are not
-    'saving state'."""
+    """True when a file tool targets this guard's own state, settings or code, or git's own files
+    (their settings can name a program that `git status` then runs). While a chat is blocked
+    those writes are the way left round the guard, so they are not 'saving state'."""
     tool_input = hook.get("tool_input")
     target = tool_input.get("file_path") or tool_input.get("notebook_path") if isinstance(tool_input, dict) else None
     if not isinstance(target, str) or not target:
@@ -806,24 +959,42 @@ def guards_own_file(hook):
     target = os.path.join(str(hook.get("cwd") or os.getcwd()), os.path.expanduser(target))
     here = os.path.dirname(os.path.abspath(__file__))
     # Any project's .claude/settings files too: they can switch plugins and hooks off.
-    folder, name = os.path.split(os.path.normpath(target))
-    if os.path.basename(folder) == ".claude" and name in ("settings.json", "settings.local.json"):
-        return True
-    roots = [STATE, os.path.join(BASE, "settings.json"), os.path.join(BASE, "settings.local.json")]
+    for path in (os.path.normpath(target).casefold(), plain_path(target)):
+        parts = re.split(r"[\\/]", path)
+        if parts[-2:] in ([".claude", "settings.json"], [".claude", "settings.local.json"], ["git", "config"]) \
+                or ".git" in parts or parts[-1] == ".gitconfig":
+            return True
+    roots = [STATE, os.path.join(BASE, "settings.json"), os.path.join(BASE, "settings.local.json"),
+             os.path.join(BASE, "plugins")]
     if os.path.basename(here) == "scripts":          # the plugin's own folder, not the stable copy's
         roots.append(os.path.dirname(here))
     return any(same_or_inside(target, root) for root in roots)
 
 
+def without_heredocs(command):
+    """`command` with each here-document commit message replaced by a plain word, or None when one
+    starts inside another quotation, where the shell would read it differently."""
+    out, end = "", 0
+    for m in HEREDOC_MESSAGE.finditer(command):
+        out += command[end:m.start()]
+        try:
+            shlex.split(out)
+        except ValueError:
+            return None
+        out, end = out + '"message"', m.end()
+    return out + command[end:]
+
+
 def plain_git(command):
     """True for git add/commit/status/diff commands joined by && (an optional cd first): no other
     command, pipe, redirect, substitution or --output. Quoted text may hold ; or &."""
-    command = HEREDOC_MESSAGE.sub('"message"', str(command))
-    if re.search(r"[$`\n\r]", command):
+    command = without_heredocs(str(command))
+    if command is None or re.search(r"[$`\n\r]", command):
         return False
     try:
         lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
         lexer.whitespace_split = True
+        lexer.commenters = ""                       # the shell does not treat a#b as a comment
         tokens = list(lexer)
     except ValueError:
         return False
@@ -834,7 +1005,7 @@ def plain_git(command):
         else:
             segments[-1].append(token)
     for i, seg in enumerate(segments):
-        if any(set(t) <= set("();<>|&") for t in seg) or any(t.startswith("--output") for t in seg):
+        if any(set(t) <= set("();<>|&") for t in seg) or any(t.startswith("--out") for t in seg):
             return False
         if i == 0 and len(segments) > 1 and len(seg) == 2 and seg[0] == "cd":
             continue
@@ -845,18 +1016,45 @@ def plain_git(command):
     return git_seen
 
 
+def own_command(command):
+    """The words after the script's name when `command` runs this guard's script and nothing else
+    (['status']), or None."""
+    command = re.sub(r"\s+2>&1\s*$", "", str(command))
+    if re.search(r"[$`\n\r;&|<>()]", command):
+        return None
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return None
+    if not words or os.path.basename(words[0]).lower() not in ("python3", "python", "py", "python3.exe", "python.exe", "py.exe"):
+        return None
+    words = words[1:]
+    while words and words[0] in ("-3", "-I"):
+        words = words[1:]
+    ours = (os.path.abspath(__file__), os.path.join(STATE, "cc_reserve_usage_credits.py"))
+    return words[1:] if words and any(plain_path(words[0]) == plain_path(p) for p in ours) else None
+
+
+def bash_command(hook):
+    tool_input = hook.get("tool_input")
+    return tool_input.get("command", "") if hook.get("tool_name") == "Bash" and isinstance(tool_input, dict) else ""
+
+
 def allowed_while_blocked(hook):
-    """Looking at files, saving state and the usage tool; nothing that starts new work."""
+    """Looking at files, saving state, reporting, the usage tool and this guard's own status;
+    nothing that starts new work."""
     tool = str(hook.get("tool_name") or "")
-    if tool in READ_TOOLS:
+    if tool in READ_TOOLS or tool in REPORT_TOOLS:
         return True
+    if tool == "Skill":
+        tool_input = hook.get("tool_input")
+        return isinstance(tool_input, dict) and tool_input.get("skill") == SETUP_SKILL
     if tool in SAVE_STATE_TOOLS:
         return not guards_own_file(hook)
     if tool in GET_USAGE_TOOLS:
         return True
     if tool == "Bash":
-        tool_input = hook.get("tool_input")
-        return plain_git(tool_input.get("command", "") if isinstance(tool_input, dict) else "")
+        return plain_git(bash_command(hook)) or own_command(bash_command(hook)) in (["status"], ["plans"])
     return False
 
 
@@ -876,48 +1074,128 @@ def emit(obj):
     sys.exit(0)
 
 
-def context(event, text):
-    emit({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}})
+def context(event, text, person=""):
+    """A note to the model and, with `person`, a line Claude Code shows to the person."""
+    out = {"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}
+    emit(dict(out, systemMessage=person) if person else out)
+
+
+def refuse(cache, hook, text, person):
+    """Deny this tool call. The turn goes on after the first refusal, so the session can save and
+    report; when it tries new work again, the turn ends."""
+    if own_command(bash_command(hook)):
+        text += (" The guard's settings cannot be changed from a blocked chat: the user can run that "
+                 "command in their own terminal, or type the override first.")
+    first = first_refusal(cache, hook)
+    if first:
+        text += " This turn is still open for that; trying new work again ends it."
+    out = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                  "permissionDecisionReason": text}}
+    emit(dict(out, systemMessage=person) if first else dict(out, **{"continue": False, "stopReason": text}))
 
 
 def no_figure(cache, hook, event):
     """With no reading: a desktop session is asked to call its get_usage tool; anywhere else the
     user is told, at most once a day, that no usage source is set up."""
-    if event != "PostToolUse":
+    if event not in AFTER_TOOL:
         return
     if desktop_session():
-        if nudge_due(cache, hook):
-            context("PostToolUse", (
+        if nudge_due(cache, hook, "asked", ask_interval(cache)):
+            context(event, (
                 "cc-reserve-usage-credits: there is no current plan usage figure. If you have a get_usage "
                 "tool, call it once now, then carry on with the task at full scope; if you do "
                 "not have one, carry on and do not guess a figure. Until a reading shows "
                 f"{WARN:.0f}% or more, usage is not a reason to shorten, defer or skip anything."))
         return
-    if time.time() - cache.get("hint_at", 0) >= HINT_SECS:
+    if time.time() - (number(cache.get("hint_at"), 0, time.time() + 60) or 0) >= HINT_SECS:
         cache["hint_at"] = time.time()
         save_cache(cache)
-        context("PostToolUse", (
+        context(event, (
             "cc-reserve-usage-credits: no usage source is set up, so the guard is not watching this plan's "
             "limits. Carry on with the task at full scope. In your next reply to the user, add "
             "one line saying that /cc-reserve-usage-credits:setup turns a source on."))
 
 
-def override_end(cache, source, resets):
-    """When an override typed now ends: once every window that is at or above the stop percent
-    has reset, so a full weekly limit does not block the chat again an hour later. With none
-    that full, the fullest window's reset; with no reading, five hours."""
-    windows = record(cache).get(WINDOW_KEYS.get(source, ""))
-    ends = [reset_ts(w[2]) for w in windows if isinstance(w, list) and len(w) == 3
-            and (number(w[1], 0, 1e6) or 0) >= STOP] if isinstance(windows, list) else []
-    ends = [e for e in ends if e and e > time.time()]
-    return max(ends) if ends else reset_ts(resets) or time.time() + 5 * 3600
+def override_end(cache, source, resets, model=None):
+    """(when an override typed now ends, whether a limit is full). It ends once every window that
+    is at or above the stop percent has reset, so a full weekly limit does not block the chat
+    again an hour later. With none that full there is nothing to outlast: it ends with the 5-hour
+    window (else the fullest one), and after five hours at the latest."""
+    now = time.time()
+    windows = stored_windows(record(cache), WINDOW_KEYS.get(source, ""), (None, None, None))
+    live = [(w, reset_ts(w[2])) for w in windows if applies(w[0], model)]
+    live = [(w, ts) for w, ts in live if ts and ts > now]
+    full = [ts for w, ts in live if w[1] >= STOP]
+    figure = current_figure(cache, model)[0] if not full else None
+    if figure is not None and figure >= STOP:     # a reading stored without its list of windows
+        full = [reset_ts(resets) or now + SHORT_OVERRIDE_SECS]
+    if full:
+        return min(max(full), now + OVERRIDE_MAX_SECS), True
+    soon = [ts for w, ts in live if is_five_hour(w[0])] or [reset_ts(resets) or 0]
+    end = soon[0] if soon[0] > now else now + SHORT_OVERRIDE_SECS
+    return min(end, now + SHORT_OVERRIDE_SECS), False
+
+
+def accept_override(cache, hook, event, source, resets, model):
+    sid = session_id(hook)
+    end, full = override_end(cache, source, resets, model)
+    part(cache, "overrides")[sid] = {"until": end, "cost": session_cost(cache, sid), "spent": plan_spent(cache)}
+    save_cache(cache)
+    accepted = ("cc-reserve-usage-credits: override accepted for this chat only, until "
+                + (f"every usage limit that is full now has reset (about {clock(end)})" if full else
+                   f"about {clock(end)}; no limit is full right now")
+                + ". Work past the limit here may draw on usage credits." + allowance_terms(cache)
+                + f" To take it back, type {OVERRIDE_COMMAND} off.")
+    # systemMessage is shown to the person by Claude Code itself, so the confirmation does not
+    # depend on the model repeating it; the note still tells the model what changed.
+    context(event, accepted + " Your reply must begin with one line telling the user the override "
+            "was accepted and that work may now use usage credits; then carry on.", accepted)
+
+
+def typed_override(cache, hook, source, resets, model):
+    """The person typed the override command. Claude Code sends this event only for a command a
+    person typed: a scheduled prompt or another session's message with the same text does not."""
+    event = "UserPromptExpansion"
+    if str(hook.get("command_name") or "").lower() != OVERRIDE_COMMAND[1:]:
+        return
+    word = str(hook.get("command_args") or "").strip().lower()
+    if not word:
+        accept_override(cache, hook, event, source, resets, model)
+    if word == "off":
+        had = overridden(cache, hook)
+        part(cache, "overrides").pop(session_id(hook), None)
+        save_cache(cache)
+        said = ("cc-reserve-usage-credits: override taken back; this chat is guarded again." if had else
+                "cc-reserve-usage-credits: this chat had no override, so there was nothing to take back.")
+    else:
+        said = (f"cc-reserve-usage-credits: nothing was lifted. Type {OVERRIDE_COMMAND} with nothing after it "
+                f"to lift the guard, or {OVERRIDE_COMMAND} off to take an override back.")
+    context(event, said + " Tell the user this in one line and do nothing else.", said)
+
+
+def refresh_copy():
+    """Bring the status line's copy of this script up to date after a plugin update."""
+    here, stable = os.path.abspath(__file__), os.path.join(STATE, "cc_reserve_usage_credits.py")
+    if not os.path.exists(stable) or os.path.realpath(here) == os.path.realpath(stable):
+        return
+    with open(here, "rb") as a, open(stable, "rb") as b:
+        new, old = a.read(), b.read()
+    if new != old:
+        tmp = f"{stable}.{os.getpid()}.tmp"
+        try:
+            with open(tmp, "wb") as f:
+                f.write(new)
+            os.replace(tmp, stable)
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
 
 
 def hook_main():
     if os.environ.get("CC_RESERVE_USAGE_CREDITS", "").lower() == "off" or os.path.exists(OFF_FILE):
         return
     try:
-        hook = json.load(sys.stdin)
+        hook = json.loads(read_stdin())
     except Exception:
         return
     if not isinstance(hook, dict):
@@ -929,45 +1207,60 @@ def hook_main():
         store_spend(cache, app_spend(hook.get("tool_response")))
         store_reading(cache, "app", app_windows(hook.get("tool_response")))
 
+    if event == "UserPromptSubmit":
+        try:
+            refresh_copy()
+        except OSError:
+            pass
+        new_turn(cache, hook)
+        if OVERRIDE_TYPED.fullmatch(str(hook.get("prompt") or "")):
+            return                                # UserPromptExpansion answers a typed command
+    if off_plan(cache, session_id(hook)):
+        return
     note_desktop_plan(cache)
-    pct, resets, label, source = current_figure(cache)
+    model = session_model(cache, hook)
+    pct, resets, label, source = current_figure(cache, model)
+    if event == "UserPromptSubmit" and model is None and pct is not None and one_model(label):
+        pct = None                                # the first tool call names the model and settles it
     name = limit_name(label)
+    after = event in AFTER_TOOL
+    ask = ""
+    if desktop_session() and source == "get_usage tool" and reading_age(cache, source) >= REFRESH_SECS:
+        ask = " This figure is a few minutes old: if you have a get_usage tool, call it once now."
 
-    if event == "PostToolUse" and (pct is None or pct < WARN) and plans_differ(cache) \
-            and time.time() - cache.get("plan_note_at", 0) >= PLAN_NOTE_SECS:
+    if after and own_command(bash_command(hook)) == ["status"]:
+        # A sandboxed shell may see an empty state folder and report "NOT GUARDED". Hooks run
+        # outside the sandbox, so what this one sees is what the guard acts on.
+        context(event, "cc-reserve-usage-credits: what the guard itself sees, outside any shell sandbox: " + (
+            f"{name} at {pct:.0f}%, from the {source}{when_text(resets)}" if pct is not None else "no current reading")
+            + f"; wind down at {WARN:.0f}%, block new work at {STOP:.0f}%; login source "
+            + ("on" if login_source_on() else "off") + ". Where the status output differs, this line is right: "
+            "the shell could not see the state folder.")
+
+    if after and (pct is None or pct < WARN) and plans_differ(cache) \
+            and time.time() - (number(cache.get("plan_note_at"), 0, time.time() + 60) or 0) >= PLAN_NOTE_SECS:
         cache["plan_note_at"] = time.time()
         save_cache(cache)
         if plan_report(cache)[0] == 2:      # ask Claude Code again: a /login may have fixed it
-            context("PostToolUse", (
+            context(event, (
                 "cc-reserve-usage-credits: the terminal's Claude Code login is on a different plan "
                 "than the desktop app. Usage in terminal sessions counts against that other plan's "
                 "limits and usage credits. Carry on with the task at full scope, and in your next "
                 "reply to the user add one line saying so and that /login in a terminal session "
                 "switches the terminal's plan."))
 
-    if event == "UserPromptSubmit" and is_override(hook.get("prompt")):
-        sid = session_id(hook)
-        part(cache, "overrides")[sid] = {
-            "until": min(override_end(cache, source, resets), time.time() + OVERRIDE_MAX_SECS),
-            "cost": session_cost(cache, sid), "spent": plan_spent(cache)}
-        save_cache(cache)
-        accepted = ("cc-reserve-usage-credits: override accepted for this chat only, until every usage "
-                    "limit that is full now has reset. Work past the limit here may draw on usage credits."
-                    + allowance_terms(cache))
-        # systemMessage is shown to the person by Claude Code itself, so the confirmation does not
-        # depend on the model repeating it; the note still tells the model what changed.
-        emit({"systemMessage": accepted,
-              "hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": (
-                  accepted + " Your reply must begin with one line telling the user the override "
-                  "was accepted and that work may now use usage credits; then carry on.")}})
+    if event == "UserPromptExpansion":
+        typed_override(cache, hook, source, resets, model)
+        return
+    if event == "UserPromptSubmit" and is_phrase(hook.get("prompt")):
+        accept_override(cache, hook, event, source, resets, model)
     if overridden(cache, hook):
         spent_out = allowance_check(cache, hook, event, pct)
         if not spent_out:
             return
         if event == "PreToolUse" and not allowed_while_blocked(hook):
-            emit({"continue": False, "stopReason": spent_out,
-                  "hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
-                                         "permissionDecisionReason": spent_out}})
+            refuse(cache, hook, spent_out, "cc-reserve-usage-credits: this chat has used its credit "
+                   f"allowance. Claude is asked to save and stop. To allow the same again, type {how_to_override()}.")
         if event == "UserPromptSubmit":
             context("UserPromptSubmit", spent_out)
         return
@@ -978,47 +1271,49 @@ def hook_main():
     when = f" (resets in {until(resets)})" if until(resets) else ""
 
     if event == "PreToolUse" and pct >= STOP and not allowed_while_blocked(hook):
-        msg = (f"cc-reserve-usage-credits: {name} at {pct:.0f}%{when}. New work is blocked so this "
-               f"session does not run past the limit and into usage credits. {STILL_ALLOWED}. "
-               "Finish checking what is already done, save it, report where things stand, and "
-               f"stop.{come_back(resets)} To override in this chat only, type "
-               f"{how_to_override()}."
-               + RESET_TIP)
-        emit({
-            "continue": False,
-            "stopReason": msg,
-            "hookSpecificOutput": {
-                "hookEventName": "PreToolUse",
-                "permissionDecision": "deny",
-                "permissionDecisionReason": msg,
-            },
-        })
+        refuse(cache, hook, (
+            f"cc-reserve-usage-credits: {name} at {pct:.0f}%{when}. New work is blocked so this "
+            f"session does not run past the limit and into usage credits. {STILL_ALLOWED}.{ask} "
+            "Finish checking what is already done, save it, report where things stand, and "
+            f"stop.{come_back(resets)} To override in this chat only, the user can type "
+            f"{how_to_override()}." + RESET_TIP), (
+            f"cc-reserve-usage-credits: {name} at {pct:.0f}%{when}. New work is blocked; Claude is asked "
+            f"to save and stop. To carry on now and maybe spend usage credits, type {how_to_override()}."))
 
-    if event == "PostToolUse" and pct >= STOP:
+    if after and pct >= STOP:
         # Past the stop percent the wind-down note below would say "run shell commands now",
         # against the block. A blocked session that reads a file is told the block still holds.
-        if nudge_due(cache, hook):
-            context("PostToolUse", (
+        if nudge_due(cache, hook, "held", NUDGE_SECS_NEAR):
+            context(event, (
                 f"cc-reserve-usage-credits: {name} at {pct:.0f}%{when}; new work is still blocked. "
                 f"{STILL_ALLOWED}. Do not try a shell command and do not use the reading tools to do "
                 "new work in its place. Check what is already done, save it, report where things "
-                f"stand and what you could not check, and end the turn.{come_back(resets)}"))
+                f"stand and what you could not check, and end the turn.{ask}{come_back(resets)}"))
         return
 
-    if event == "PostToolUse" and pct >= WARN and nudge_due(cache, hook):
-        context("PostToolUse", (
+    if after and pct >= WARN and nudge_due(cache, hook):
+        context(event, (
             f"cc-reserve-usage-credits: {name} at {pct:.0f}%{when}. Wind down: start no new step, but "
             "finish the one you are on and run the checks that settle the work already done. A "
             "read or a command is cheap; do not skip one or report something unverified because "
             "of usage. Run tests and other shell commands now: they are blocked at "
             f"{STOP:.0f}%, where only reading files and saving state stay allowed. Then commit or "
-            "write state to a file, report where things stand, and end the turn."))
+            "write state to a file, report where things stand, and end the turn." + ask),
+            f"cc-reserve-usage-credits: {name} at {pct:.0f}%{when}. Claude is asked to finish its step, save "
+            f"and report; new work is blocked at {STOP:.0f}%.")
+
+    if after and ask and pct >= NEAR and nudge_due(cache, hook, "asked", NUDGE_SECS_NEAR):
+        context(event, (
+            f"cc-reserve-usage-credits: {name} was at {pct:.0f}% a few minutes ago and may be nearer now. If you "
+            "have a get_usage tool, call it once, then carry on with the task at full scope."))
 
     if event == "UserPromptSubmit" and pct >= STOP:
         context("UserPromptSubmit", (
             f"cc-reserve-usage-credits: {name} at {pct:.0f}%{when}; new work is blocked. Do not start "
-            f"new work. {STILL_ALLOWED}. Answer briefly, and tell the user:{come_back(resets)} To override in this "
-            f"chat only, they can type {how_to_override()}." + RESET_TIP))
+            f"new work. {STILL_ALLOWED}.{ask + ' If it shows less, the block lifts and you can carry on.' if ask else ''} Answer briefly, and tell the user:{come_back(resets)} To override in this "
+            f"chat only, they can type {how_to_override()}." + RESET_TIP
+            + ("" if ask or source != "status line" else " If they have just used one, this figure updates after "
+               "your reply; ask them to send one more message.")))
 
 
 def amount(value, currency=None):
@@ -1046,8 +1341,8 @@ def allowance_check(cache, hook, event, pct):
         return ""
     used, basis = credits_used(cache, hook, pct)
     if used is None:
-        if event == "PostToolUse" and desktop_session() and nudge_due(cache, hook):
-            context("PostToolUse", (
+        if event in AFTER_TOOL and desktop_session() and nudge_due(cache, hook, "asked", ask_interval(cache)):
+            context(event, (
                 "cc-reserve-usage-credits: this chat has a credit allowance but no current figure for "
                 "credit spend. If you have a get_usage tool, call it once now, then carry on."))
         return ""
@@ -1057,10 +1352,10 @@ def allowance_check(cache, hook, event, pct):
                 f"{amount(allowance)}, measured as {basis}). New work is blocked. {STILL_ALLOWED}. "
                 "Save what is unsaved, report, and stop. To allow the same amount again in this chat, the user can type "
                 f"{how_to_override()}.")
-    if event == "PostToolUse" and used > 0 and used >= allowance * ALLOWANCE_NEAR and not entry.get("told"):
+    if event in AFTER_TOOL and used > 0 and used >= allowance * ALLOWANCE_NEAR and not entry.get("told"):
         entry["told"] = True
         save_cache(cache)
-        context("PostToolUse", (
+        context(event, (
             f"cc-reserve-usage-credits: {amount(used)} of this chat's {amount(allowance)} credit allowance "
             f"is spent (measured as {basis}). Finish the step you are on, save state and report; "
             "new work is blocked once the allowance is spent."))
@@ -1094,6 +1389,15 @@ def describe_spend(spend):
 def cmd_status():
     cache = load_cache()
     print(f"State folder: {STATE}")
+    if os.environ.get("CC_RESERVE_USAGE_CREDITS", "").lower() == "off" or os.path.exists(OFF_FILE):
+        print("The guard is switched OFF (" + ("a file named off in the state folder" if os.path.exists(OFF_FILE)
+              else "CC_RESERVE_USAGE_CREDITS=off") + "): nothing is warned about or blocked.")
+    if config_broken():
+        print(CONFIG_BROKEN)
+    billed = off_plan(cache)
+    if billed:
+        print(f"{billed} is set here: a session started from this shell is billed to that, not to a plan, "
+              "so the guard leaves it alone.")
     print(f"Plan record: {session_org(cache)}")
     print(f"Thresholds: wind down at {WARN:.0f}%, block new work at {STOP:.0f}%"
           + (" (the wind-down percent is not below the stop percent, so there is no separate "
@@ -1118,7 +1422,13 @@ def cmd_status():
         print("Current reading: none. NOT GUARDED: nothing is warned about or blocked in this "
               "session until a source reports a reading")
         return 1
-    print(f"Current reading: {limit_name(label)} at {pct:.0f}%, from the {source}")
+    age = reading_age(cache, source)
+    print(f"Current reading: {limit_name(label)} at {pct:.0f}%, from the {source}"
+          + (f", taken {int(age // 3600)}h {int(age % 3600 // 60)}m ago" if age >= 60 else ""))
+    if pct >= STOP and age >= FIGURE_SECS:
+        print("  It is kept until the limit resets or a newer reading arrives.")
+    if one_model(label):
+        print(f"  That limit is for {one_model(label).capitalize()} only: sessions on another model are not blocked by it.")
     if until(resets):
         print(f"Resets in: {until(resets)}")
     windows = rec.get(WINDOW_KEYS.get(source, ""))
@@ -1132,18 +1442,32 @@ def cmd_status():
     return 0
 
 
+def same_as_before(cache, sid, windows, cost):
+    """True when this session only repeats figures it already gave. Claude Code redraws the status
+    line of an idle session too (a changed permission mode, say), with the figures of its last
+    reply; those must not replace, or renew, a reading another session has taken since."""
+    if not sid:
+        return False
+    now = [cost, {w[0]: [w[1], w[2]] for w in windows}]
+    old = part(cache, "seen").get(sid)
+    part(cache, "seen")[sid] = [time.time()] + now
+    # A window that is gone has only reset; a changed or new one is news.
+    return isinstance(old, list) and len(old) == 3 and isinstance(old[2], dict) and old[1] == cost \
+        and all(old[2].get(k) == v for k, v in now[1].items())
+
+
 def cmd_statusline(args):
     """Record what Claude Code passed to the status line and print a short usage line. With
     `--then "<command>"` the same input is then handed to that command (a status line the user
     already had), whose output is the status line."""
-    raw = sys.stdin.read()
+    raw = read_stdin()
     then = args[args.index("--then") + 1] if "--then" in args[:-1] else None
     try:
         data = json.loads(raw)
     except Exception:
         data = None
     if not isinstance(data, dict):
-        return subprocess.run(then, shell=True, input=raw, text=True).returncode if then else 0
+        return subprocess.run(then, shell=True, input=raw.encode("utf-8")).returncode if then else 0
     cache = load_cache()
     windows = plan_windows(data.get("rate_limits") if isinstance(data.get("rate_limits"), dict) else None)
     cost = number((data.get("cost") or {}).get("total_cost_usd") if isinstance(data.get("cost"), dict)
@@ -1151,14 +1475,16 @@ def cmd_statusline(args):
     try:                                    # a status line must print even if nothing can be saved
         if cost is not None and data.get("session_id"):
             part(cache, "costs")[str(data["session_id"])] = [cost, time.time()]
-            save_cache(cache)
-        if windows:
+        repeat = same_as_before(cache, str(data.get("session_id") or ""), windows, cost) if windows else True
+        if not repeat:
             store_reading(cache, "sl", windows)
-    except OSError:
+        if windows or cost is not None:
+            save_cache(cache)
+    except Exception:
         pass
     if then:
         sys.stdout.flush()
-        return subprocess.run(then, shell=True, input=raw, text=True).returncode
+        return subprocess.run(then, shell=True, input=raw.encode("utf-8")).returncode
     if "--quiet" not in args:
         short = {"5-hour": "5h", "Weekly (all models)": "wk"}
         print(" | ".join(f"{short.get(label, label)} {pct:.0f}%" for label, pct, _ in windows)
@@ -1194,18 +1520,37 @@ def cmd_check(args=()):
     return 0
 
 
+CONFIG_BROKEN = (f"Your saved settings cannot be read: {CONFIG} is not valid JSON, so the defaults are in "
+                 "use. Fix the file, or delete it to start again.")
+
+
+def config_broken():
+    """True when config.json is there but is not a JSON object. Saving then would lose what it holds."""
+    try:
+        with open(CONFIG, encoding="utf-8-sig") as f:
+            return not isinstance(json.load(f), dict)
+    except FileNotFoundError:
+        return False
+    except ValueError:
+        return True
+
+
 def cmd_login_source(args):
     if not args or args[0] not in ("on", "off"):
         print("usage: cc_reserve_usage_credits.py login-source on|off")
+        return 2
+    if config_broken():
+        print("Not saved. " + CONFIG_BROKEN)
         return 2
     config = load_json(CONFIG)
     config["login_source"] = args[0] == "on"
     save_json(CONFIG, config)
     if args[0] == "off":  # forget the reading it produced
         cache = load_cache()
-        for rec in cache.get("orgs", {}).values():
-            for key in ("pct", "resets_at", "label", "error", "fetched", "windows"):
-                rec.pop(key, None)
+        for rec in part(cache, "orgs").values():
+            for key in ("pct", "resets_at", "label", "error", "fetched", "windows", "login_at"):
+                if isinstance(rec, dict):
+                    rec.pop(key, None)
         save_cache(cache)
     print(f"Login source is now {args[0]}.")
     return 0
@@ -1216,6 +1561,9 @@ def cmd_set(args):
     usage = "usage: cc_reserve_usage_credits.py set warn N | set stop N | set allowance N|off | set phrase on|off"
     if len(args) != 2 or args[0] not in ("warn", "stop", "allowance", "phrase"):
         print(usage)
+        return 2
+    if config_broken():
+        print("Not saved. " + CONFIG_BROKEN)
         return 2
     name, raw = args
     config = load_json(CONFIG)
@@ -1245,7 +1593,7 @@ def cmd_set(args):
     save_json(CONFIG, config)
     if name == "phrase":
         print(("On: typing \"continue anyway\" as a whole message now lifts the guard for that chat, "
-               "at any usage level, until the window resets. It is ordinary English: typed in answer "
+               "at any usage level, until the full limits reset (five hours at most when none is full). It is ordinary English: typed in answer "
                "to an unrelated question it still counts, and that chat can then spend usage credits. "
                "Claude Code shows a line each time an override is accepted.") if value else
               f"Off: only the typed command {OVERRIDE_COMMAND} lifts the guard.")
@@ -1302,8 +1650,10 @@ def state_readable():
             except (FileNotFoundError, NotADirectoryError):
                 return True                    # nothing there yet (or not a folder): writing will say
         os.listdir(STATE)
-        with open(CACHE):
-            pass
+        for path in (CACHE, CONFIG):
+            if os.path.exists(path):
+                with open(path):
+                    pass
     except OSError:
         return False
     return True

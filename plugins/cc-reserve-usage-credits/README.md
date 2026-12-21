@@ -17,12 +17,12 @@ This plugin, called the guard from here on, gives the session that number and ac
 
 1. **Below 90% of a plan limit:** it stays out of the way.
 2. **At 90%:** Claude is told to finish the step it is on, run its checks, save and report.
-3. **At 97%:** new work is blocked. The session can still read files and save its work, and
-   the message says when the limit resets.
+3. **At 97%:** new work is blocked. The session gets the rest of that turn to save and report,
+   and the message says when the limit resets.
 
 If the work cannot wait for the reset, you type one command in that chat (a chat here means
-one Claude Code session) and it carries on, using usage credits if the plan has them. That is
-the only way the guard lets a chat past the stop percent.
+one Claude Code session) and it carries on, using usage credits if the plan has them. Only a
+person can type it.
 
 **Who it is for:** anyone who runs long or unattended Claude Code sessions close to a 5-hour
 or weekly limit, with or without usage credits. Without credits, the gain is a clean stop
@@ -70,8 +70,14 @@ details are under "The login source, plainly".
 
    If there is no `python3` command the hooks cannot start, and sessions run unguarded with no
    warning. This is common on Windows, where Python is often installed as `python` or `py`
-   only: make `python3` start Python 3 there (an alias or a copy named `python3` on the PATH),
-   then restart Claude Code. Windows has had automated tests only, not a real session, so
+   only. It has to be a real `python3.exe`: Claude Code starts hooks without a shell, so an alias
+   or a `.bat` file does not work. One way, in PowerShell, is to copy the one you have:
+
+   ```powershell
+   $p = (Get-Command python).Source; Copy-Item $p (Join-Path (Split-Path $p) python3.exe)
+   ```
+
+   Then restart Claude Code. Windows has had automated tests only, not a real session, so
    check for a live reading before you rely on it there.
 
 2. **Install.**
@@ -101,13 +107,15 @@ details are under "The login source, plainly".
 
 ### What a stop looks like
 
-At the stop percent, Claude's next tool call is refused with a message like this, and the turn
-ends:
+At the stop percent, Claude's next piece of new work is refused with a message like this. You see
+a short version of it. Claude can use the rest of the turn to save and report; if it tries new
+work again, the turn ends.
 
 > cc-reserve-usage-credits: 5-hour plan limit at 97% (resets in 1h 12m). New work is blocked so
 > this session does not run past the limit and into usage credits. Reading files (Read, Grep,
 > Glob) and saving state (Write, Edit, a plain git add or commit) are still allowed; other
-> shell commands, tests included, are not. [...] The limit resets at about 14:30. After that,
+> shell commands, tests included, are not. Finish checking what is already done, save it, report
+> where things stand, and stop. The limit resets at about 14:30. After that,
 > send any message in this chat to carry on.
 
 You then have three choices:
@@ -125,35 +133,48 @@ The rest of this page is reference. Read it when you need it.
 | Fullest plan limit | What happens |
 |---|---|
 | Below 90% | No wind-down and no block. The only things the guard may say are listed under "Other notices". |
-| 90% and above | Claude is told to start no new step, finish the one it is on, run the checks that settle the work already done (tests and other commands now, because they are blocked at the stop percent), save state and report. |
-| 97% and above | New work is blocked and the turn ends. Still allowed: the file-reading tools (Read, Grep, Glob, and LS and NotebookRead where they exist); Write, Edit and NotebookEdit; `git add`, `git commit`, `git status` and `git diff`; and the desktop app's usage tool. Everything else is refused, including other shell commands, tests, web access and starting subagents. |
-| You type `/cc-reserve-usage-credits:override` | The guard lifts for that one chat and Claude Code shows a line confirming it. It has to be your whole message, so quoted text never triggers it, and Claude cannot type it for you. |
+| 90% and above | Claude is told to start no new step, finish the one it is on, run the checks that settle the work already done (tests and other commands now, because they are blocked at the stop percent), save state and report. You see a one-line notice. |
+| 97% and above | New work is blocked. The first refusal leaves the turn open so Claude can save and report; trying new work again ends it. Still allowed: the file-reading tools (Read, Grep, Glob, and LS and NotebookRead where they exist); Write, Edit and NotebookEdit; `git add`, `git commit`, `git status` and `git diff`; asking you a question and keeping the to-do list; the desktop app's usage tool; and this plugin's own setup skill and `status` report. Everything else is refused, including other shell commands, tests, web access and starting subagents. |
+| You type `/cc-reserve-usage-credits:override` | The guard lifts for that one chat and Claude Code shows a line confirming it. It has to be your whole message, so quoted text never triggers it. Claude cannot type it for you: a scheduled task or a message from another session with the same text lifts nothing. |
+| You type `/cc-reserve-usage-credits:override off` | The override is taken back and the chat is guarded again. |
 | The chat spends its credit allowance | If you set one, new work is blocked again once that chat has spent that much in usage credits. Typing the override again allows the same amount again. |
 
 The percent is how much of a plan limit is used. The guard watches every limit (the 5-hour one
 and each weekly one) and acts on whichever is fullest. Usage credits are not part of that
 percent: they are what gets spent after a limit reaches 100%.
 
+**A limit for one model** (a Fable-only weekly limit, say) counts only in sessions that run that
+model. Claude Code tells hooks the model from version 2.1.345 on; with an older version such a
+limit counts for every session, to be safe.
+
+**How long a block lasts.** Until the limit resets, or until a newer reading shows less, which is
+what happens after a free limit reset. It does not run out because the reading is old.
+
 **A "chat"** here means one Claude Code session.
 
 **How long an override lasts.** It belongs to the session it was typed in; a new session
 starts guarded. It ends once every limit that was at or above the stop percent when you typed
-it has reset. If none was that full, it ends when the fullest limit resets; with no reading at
-all, after five hours; and never later than eight days. While it lasts, that chat gets no
-wind-down message either. There is no command to take an override back, so set a credit
-allowance if you want a cap.
+it has reset, and never later than eight days. If none was that full, it ends when the 5-hour
+limit resets, and after five hours at the latest. The line that confirms it gives the time.
+While it lasts, that chat gets no wind-down message either. To end it sooner, type
+`/cc-reserve-usage-credits:override off`; to cap what it can spend, set a credit allowance.
 
 **The git commands** may be chained with `&&` or `;`, follow a `cd`, and use a here-document
 commit message. Nothing else may be mixed in.
 
-**While blocked, a session cannot write** to the guard's state folder, the plugin's code, or a
-Claude settings file (`settings.json` or `settings.local.json`, in your Claude config folder
-or in any project's `.claude` folder). Write and Edit to other files are allowed, wherever
+**While blocked, a session cannot write** to the guard's state folder, installed plugins, a Claude
+settings file (`settings.json` or `settings.local.json`, in your Claude config folder or in any
+project's `.claude` folder), or git's own files (anything in `.git`, and your git config). Write and Edit to other files are allowed, wherever
 they are.
 
 **Subagents.** A subagent's tool calls pass through the same hooks, so a subagent is wound
 down and blocked like the session that started it. Starting a new subagent counts as new work
 and is refused while blocked.
+
+**Sessions on an API key or a cloud provider** (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`,
+Bedrock, Vertex or Foundry set in the environment) are not billed to a plan, so the guard leaves
+them alone, unless Claude Code gives that session plan usage. A key that comes from an
+`apiKeyHelper` setting is not noticed.
 
 ### Other notices
 
@@ -163,7 +184,8 @@ talking hears nothing. The wind-down message repeats at most every ten minutes.
 - With no usage source, one terminal session a day (the first to run a tool) is told that the
   guard is not watching.
 - A desktop session with no current reading is asked to call the usage tool, about every ten
-  minutes while it is working, or every two minutes if the last reading was 75% or more.
+  minutes while it is working. From 75% up it is asked every two minutes, so that a fast
+  session does not run past the limit between two readings.
 - When the terminal and the desktop app are known to be on different plans, one session a day
   says so, and only while usage is below the wind-down percent.
 
@@ -247,7 +269,7 @@ guard:
 Before you opt in, know that:
 
 - on macOS the first read may show a Keychain prompt asking whether to allow access;
-- when the network is down, one tool call every two minutes can pause for up to eight seconds
+- when the network is down, one tool call every two minutes can pause for about eight seconds
   while the request times out;
 - on a computer where the stored login belongs to a different plan than the session, the guard
   refuses to use it for that session;
@@ -280,14 +302,14 @@ account; on Windows it has the usual permissions of its parent folder.
 
 - `cache.json`: the latest usage reading for each plan (percent used, reset times, credit
   spend if reported, the last login-source error by name), filed under the plan's organisation
-  id; the ids of chats that were warned or overridden, with the time; each chat's last
-  reported cost, used for the credit allowance; the plan id last seen for the desktop app and
+  id; the ids of chats that were warned, blocked or overridden, with the time; each chat's model
+  and the cost and usage figures it last reported; the plan id last seen for the desktop app and
   the plan id and type last reported for the terminal login; and the times of the last
   once-a-day notices. The chat entries expire by themselves.
 - `config.json`: your saved choices (the wind-down and stop percents, the credit allowance, the
   phrase and login-source switches).
 - a copy of the script, if you use the status line source, so the status line keeps working
-  across plugin updates.
+  across plugin updates. The plugin brings the copy up to date after an update.
 
 The login itself is never stored there.
 
@@ -328,7 +350,9 @@ override phrase on"). After that, typing `continue anyway` as your whole message
 guard. It is off by default because it is ordinary English. If Claude asks "two tests fail,
 continue anyway?" and you answer with those words, the guard is lifted for that chat, for as long as
 an override lasts, at whatever usage level you were at, and the chat can then run into usage credits.
-The line Claude Code shows when an override is accepted is the only warning.
+The line Claude Code shows when an override is accepted is the only warning. The phrase also
+lacks the command's protection: a scheduled task or another session's message that consists of
+those words lifts the guard too.
 
 ## Resets
 
@@ -339,7 +363,8 @@ wait or spend.
 Claude sometimes gives a plan a free limit reset. The guard cannot see whether you have one,
 because none of its sources report it. When it blocks, it reminds you where to look: Settings >
 Usage > Limit resets in Claude on the web, the desktop app or the mobile app. After you use
-one, the guard lifts by itself on the next reading.
+one, the guard lifts by itself on the next reading: in the desktop app Claude is told to take one
+when you send a message, and in a terminal the figure updates after Claude's next reply.
 
 ## Settings
 
@@ -369,19 +394,23 @@ python3 plugins/cc-reserve-usage-credits/scripts/cc_reserve_usage_credits.py sta
 ## Limits worth knowing
 
 - The guard is a brake for a cooperating session, not a sandbox. Before a session is blocked,
-  nothing stops a shell command from changing the guard's files or your settings. The allowed
-  git commands run your repository's own git hooks.
-- Readings from the status line and the desktop app's usage tool expire after 10 minutes (an
-  hour for a weekly-only plan that is far from its limit). A stale usage reading never blocks
-  anything.
+  nothing stops a shell command from changing the guard's files or your settings.
+- Readings below the stop percent expire after 10 minutes (an hour for a weekly-only plan that
+  is far from its limit). One at or above it holds until its limit resets or a newer reading
+  arrives.
+- The settings cannot be changed from a blocked chat. Run the `set` command in your own
+  terminal, or type the override first.
+- `git commit` runs your repository's own hooks, including ones kept in ordinary project files
+  (a `.husky` folder, say), which a blocked session may still write.
 - On macOS and Linux, Claude Code may not offer the Grep and Glob tools; Read is always there.
   A blocked session that needs to search can still read files one by one.
 - The credit allowance uses cost and spend figures no older than 15 minutes, sampled each time
   that chat runs a tool. Spend between two samples is counted at the next one, so a chat can
   pass its allowance by the cost of one step before it is blocked. Whether a subagent's spend
   shows up in its parent chat's cost figure has not been tested.
-- The hooks start Python on every prompt and twice per tool call. Measured on one Apple
-  laptop, each start took about 30 milliseconds, so about 60 milliseconds per tool call.
+- The hooks start Python on every prompt and twice per tool call. Each start
+  took about 30 milliseconds on an Apple laptop and 60 on a small cloud machine, so expect about
+  60 to 120 milliseconds per tool call.
 - Hooks and the status line write one small cache file; writes are locked and merged so one
   does not undo another.
 - On macOS with `CLAUDE_CONFIG_DIR` set, the login source reads only the credentials file, not

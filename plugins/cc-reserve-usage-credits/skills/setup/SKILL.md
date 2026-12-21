@@ -12,7 +12,9 @@ why. Never let setup end sounding finished when there is no reading.
 The guard script is `"${CLAUDE_PLUGIN_ROOT}/scripts/cc_reserve_usage_credits.py"`. Run it with `python3`
 (`python` or `py -3` on Windows if `python3` is missing). The plugin's hooks call `python3`
 themselves: on a computer with no `python3` command the guard does not run at all until one
-exists on the PATH, so say that plainly when it comes up.
+exists on the PATH, so say that plainly when it comes up. On Windows it must be a real
+`python3.exe`: hooks start without a shell, so an alias or a `.bat` file does not work. Copying
+`python.exe` to `python3.exe` in the same folder is one way; then restart Claude Code.
 
 ## Rules that do not bend
 
@@ -20,12 +22,20 @@ exists on the PATH, so say that plainly when it comes up.
   copy the login yourself (no `security` command, no opening `.credentials.json`). Only the
   script touches the login, and only after the user said yes in step 3.
 - If the user pastes a token, password or key anyway, do not use it and do not repeat it back,
-  not even in part. Say it is not needed and that they should treat it as exposed.
+  not even in part. Open your final reply with this: it was not used, it is not needed because the
+  login source reads the login Claude Code already stored, and they should treat it as exposed.
 - Change the user's settings file only after they agree to that specific change.
 - If a command says it cannot read or could not write its state folder, this shell is sandboxed. Do not retry
   it or work around it. Give the user that exact command to run in their own terminal, say that
   nothing was read or saved yet, and carry on when they say it is done. Do not report "no
   reading" in that case: you do not know.
+- After you run `status`, a note from the guard's own hook may follow that starts "what the guard
+  itself sees". Trust it over the output: a sandboxed shell can show an empty state folder, and so
+  "NOT GUARDED", while the guard is working. Report the note's reading; if the two
+  differ, add that settings have to be changed from the user's own terminal.
+- While the chat is blocked (usage at or above the stop percent) only `status` and `plans` run.
+  For any other command give the user the exact line to run in their own terminal, or tell them
+  they can type `/cc-reserve-usage-credits:override` first. Do not retry it.
 - If a step fails, say what failed in one line and what the user can do. Do not guess a figure.
 
 ## Steps
@@ -127,14 +137,17 @@ exists on the PATH, so say that plainly when it comes up.
      also switch on a typed phrase, `continue anyway`. Mention it in one line and say you
      recommend leaving it off; go into it only if they are interested. Before they choose tell
      them the caveats in plain words: it is ordinary English, so typing it in answer to an
-     unrelated question ("tests fail, continue anyway?") still lifts the guard; it counts at
-     any usage level, not only when the chat is blocked; and from then until the window resets
-     that chat can spend usage credits. Claude Code shows a line each time an override is
+     unrelated question ("tests fail, continue anyway?") still lifts the guard; a scheduled task
+     with those words lifts it too, which it cannot do with the command; it counts at any usage
+     level, not only when the chat is blocked; and while it lasts that chat can spend usage
+     credits. Claude Code shows a line each time an override is
      accepted, which is the only warning. Recommend leaving it off unless they find the
      command awkward. Switch it on only after they say yes having heard this.
 
    Save each changed value with `... cc_reserve_usage_credits.py set warn N`, `set stop N`,
-   `set allowance N` (or `set allowance off`) and `set phrase on` (or `set phrase off`). If a `set` is refused, tell the user why in one
+   `set allowance N` (or `set allowance off`) and `set phrase on` (or `set phrase off`). The two
+   percents are checked against each other at each save: when both go up save `stop` first, when
+   both go down save `warn` first. If a `set` is refused, tell the user why in one
    line and ask again; do not pick a value for them.
 
 6. **Prove it.** Run `status` once more and report, in this order:
@@ -144,11 +157,12 @@ exists on the PATH, so say that plainly when it comes up.
    - what will happen, in plain words with the user's own percents: at the wind-down percent
      Claude is told to finish its step, run its checks, save and report; at the stop percent
      new work is blocked, and only reading files and saving work stay allowed, until the limit
-     resets;
+     resets. A limit for one model blocks only sessions on that model;
    - the credit allowance;
    - how to spend credits on purpose: typing `/cc-reserve-usage-credits:override` (and the phrase,
      if they switched it on) as a whole message lifts the guard for that one chat until the
-     limits that were full have reset or its allowance is spent.
+     limits that were full have reset or its allowance is spent, and
+     `/cc-reserve-usage-credits:override off` takes it back.
 
    If there is still no reading, do not report any of that as working. Say "not guarded yet":
    nothing will be warned about or blocked in this kind of session, and name the one thing

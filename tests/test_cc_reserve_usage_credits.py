@@ -12,12 +12,14 @@ G = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "plugins", "c
 FUTURE = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
 PAST = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
 ORG = "org-a"
-SHARED = ("warned", "overrides", "cli_org", "hint_at")   # cache keys that are not per plan
+SHARED = ("warned", "asked", "stops", "models", "overrides", "cli_org", "hint_at")   # cache keys that are not per plan
 DESKTOP = {"CLAUDE_CODE_ENTRYPOINT": "claude-desktop"}
 WINDOWS_ROOT = os.environ.get("SYSTEMROOT")                     # read before any test changes the environment
 TOKEN = "made-up-token-value"
 GUARD_ENV = ("CC_RESERVE_USAGE_CREDITS", "CC_RESERVE_USAGE_CREDITS_WARN", "CC_RESERVE_USAGE_CREDITS_STOP",
-             "CC_RESERVE_USAGE_CREDITS_ALLOWANCE", "CC_RESERVE_USAGE_CREDITS_PHRASE", "CLAUDE_CODE_ENTRYPOINT")
+             "CC_RESERVE_USAGE_CREDITS_ALLOWANCE", "CC_RESERVE_USAGE_CREDITS_PHRASE", "CLAUDE_CODE_ENTRYPOINT",
+             "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
+             "CLAUDE_CODE_USE_FOUNDRY")
 
 
 # A stand-in for the `claude` command, first on PATH for every test, so no test asks the real
@@ -102,6 +104,14 @@ class Home:
         assert r.returncode == 0, r.stderr
         return json.loads(r.stdout) if r.stdout.strip() else None
 
+    def override(self, sid="s", args="", env=None, org=ORG):
+        """The person types the override command: Claude Code sends both prompt events for it."""
+        typed = (OVERRIDE + " " + args).strip()
+        assert self.run("UserPromptSubmit", sid, prompt=typed, env=env, org=org) is None   # one answer, not two
+        return self.run("UserPromptExpansion", env=env, org=org, raw=json.dumps({
+            "hook_event_name": "UserPromptExpansion", "session_id": sid, "expansion_type": "slash_command",
+            "command_name": OVERRIDE[1:], "command_args": args, "command_source": "plugin", "prompt": typed}))
+
     def cli(self, *args, stdin="", env=None, org=ORG):
         r = subprocess.run([sys.executable, "-I", G, *args], input=stdin, capture_output=True,
                            text=True, env=self.env(env, org))
@@ -117,8 +127,7 @@ class Home:
 
 
 def denied(out):
-    return bool(out) and out["hookSpecificOutput"].get("permissionDecision") == "deny" \
-        and out["continue"] is False
+    return bool(out) and out["hookSpecificOutput"].get("permissionDecision") == "deny"
 
 
 GET_USAGE = "mcp__ccd_session_mgmt__get_usage"
@@ -218,8 +227,10 @@ def test_app_reading_is_shared_and_expires():
         h.run("PostToolUse", raw=five_hour(98))
         assert h.read()["app_pct"] == 98
         assert denied(h.run("PreToolUse", "other-session"))
+        h.run("PostToolUse", raw=five_hour(93))
+        assert "Wind down" in note(h.run("PostToolUse", "third"))
         c = h.read(); c["app_at"] -= 700; h.seed(**c)               # older than 10 min
-        assert h.run("PreToolUse", "other-session") is None
+        assert "Wind down" not in note(h.run("PostToolUse", "fourth"))
 
 
 def test_reading_stops_counting_after_its_reset():
@@ -255,7 +266,7 @@ def test_override_is_confirmed_to_the_person_by_claude_code_itself():
     with Home() as h:
         h.fig(98)
         assert h.cli("set", "allowance", "1")[0] == 0
-        out = h.run("UserPromptSubmit", "sm1", prompt=OVERRIDE)
+        out = h.override("sm1")
         assert out["systemMessage"].startswith("cc-reserve-usage-credits: override accepted for this chat only")
         assert "credit allowance is 1.00" in out["systemMessage"]
         assert "systemMessage" not in (h.run("UserPromptSubmit", "sm2", prompt="continue") or {})
@@ -264,7 +275,7 @@ def test_override_is_confirmed_to_the_person_by_claude_code_itself():
 def test_the_override_command_typed_by_the_person_lifts_the_guard_like_the_phrase():
     with Home() as h:
         h.fig(98)
-        assert "override accepted" in note(h.run("UserPromptSubmit", "c1", prompt="/cc-reserve-usage-credits:override"))
+        assert "override accepted" in note(h.override("c1"))
         assert h.run("PreToolUse", "c1") is None
         for i, prompt in enumerate(("see /cc-reserve-usage-credits:override in the README",
                                     "the report said: /cc-reserve-usage-credits:override\nand more",
@@ -325,12 +336,12 @@ def test_override_lasts_until_every_full_window_has_reset():
         h.cli("statusline", stdin=json.dumps({"rate_limits": {
             "five_hour": {"used_percentage": 98, "resets_at": time.time() + 3600},
             "seven_day": {"used_percentage": 97, "resets_at": day3}}}))
-        h.run("UserPromptSubmit", "w", prompt=OVERRIDE)
+        h.override("w")
         assert abs(h.read()["overrides"]["w"]["until"] - day3) < 5
         h.cli("statusline", stdin=json.dumps({"rate_limits": {
             "five_hour": {"used_percentage": 98, "resets_at": time.time() + 3600},
             "seven_day": {"used_percentage": 60, "resets_at": day3}}}))
-        h.run("UserPromptSubmit", "w2", prompt=OVERRIDE)
+        h.override("w2")
         assert h.read()["overrides"]["w2"]["until"] - time.time() < 3700    # only the full window counts
 
 
@@ -365,7 +376,7 @@ def test_plain_continue_is_not_an_override():
 def test_nudge_interval_shortens_near_the_limit():
     with Home() as h:
         for pct, expect in ((80, True), (50, False)):
-            h.seed(app_pct=pct, app_at=time.time() - 700, warned={"n": time.time() - 200})
+            h.seed(app_pct=pct, app_at=time.time() - 700, asked={"n": time.time() - 200})
             assert bool(h.run("PostToolUse", "n", env=DESKTOP)) is expect
 
 
@@ -751,7 +762,7 @@ def test_the_phrase_does_nothing_until_it_is_switched_on():
 def test_override_never_outlives_a_weekly_window():
     with Home() as h:
         h.fig(98, resets=time.time() * 1000 * 1000)                 # a nonsense far-future reset
-        h.run("UserPromptSubmit", "o", prompt=OVERRIDE)
+        h.override("o")
         assert h.read()["overrides"]["o"]["until"] - time.time() <= 8 * 86400 + 5
 
 
@@ -857,7 +868,7 @@ def cost(h, sid, usd, five=100):
 def test_allowance_blocks_a_chat_once_its_session_cost_reaches_it():
     with Home() as h:
         cost(h, "c1", 2.00)
-        said = note(h.run("UserPromptSubmit", "c1", prompt=OVERRIDE, env=ALLOW1))
+        said = note(h.override("c1", env=ALLOW1))
         assert "override accepted" in said and "credit allowance is 1.00" in said
         assert h.run("PreToolUse", "c1", env=ALLOW1) is None
         cost(h, "c1", 2.60)
@@ -875,7 +886,7 @@ def test_allowance_blocks_a_chat_once_its_session_cost_reaches_it():
         assert "credit allowance" in note(h.run("UserPromptSubmit", "c1", prompt="hi", env=ALLOW1))
         assert h.run("PreToolUse", "c1") is None                     # no allowance set: no cap
         # the phrase again allows the same amount again, counted from now
-        h.run("UserPromptSubmit", "c1", prompt=OVERRIDE, env=ALLOW1)
+        h.override("c1", env=ALLOW1)
         assert h.run("PreToolUse", "c1", env=ALLOW1) is None
         cost(h, "c1", 4.10)
         assert denied(h.run("PreToolUse", "c1", env=ALLOW1))
@@ -885,7 +896,7 @@ def test_allowance_is_per_chat():
     with Home() as h:
         cost(h, "b", 1.00); cost(h, "a", 8.50)
         for sid in ("b", "a"):
-            h.run("UserPromptSubmit", sid, prompt=OVERRIDE, env=ALLOW1)
+            h.override(sid, env=ALLOW1)
         cost(h, "a", 9.00)                                           # 0.50 since its own override
         assert h.run("PreToolUse", "a", env=ALLOW1) is None
         assert h.run("PreToolUse", "b", env=ALLOW1) is None
@@ -898,7 +909,7 @@ def test_allowance_is_per_chat():
 def test_session_cost_counts_only_once_the_plan_is_used_up():
     with Home() as h:
         cost(h, "p", 1.00, five=98)
-        h.run("UserPromptSubmit", "p", prompt=OVERRIDE, env=ALLOW1)
+        h.override("p", env=ALLOW1)
         cost(h, "p", 6.00, five=99)                                  # still inside the plan
         assert h.run("PreToolUse", "p", env=ALLOW1) is None
         cost(h, "p", 6.50, five=100)                                 # now on credits: 0.50 so far
@@ -911,7 +922,7 @@ def test_session_cost_counts_only_once_the_plan_is_used_up():
 def test_allowance_measured_from_plan_credit_spend_when_no_session_cost():
     with Home() as h:
         h.run("PostToolUse", raw=app_response(("5-hour limit", 100, FUTURE), extra=credits("10.00")))
-        h.run("UserPromptSubmit", "d", prompt=OVERRIDE, env=ALLOW1)
+        h.override("d", env=ALLOW1)
         h.run("PostToolUse", raw=app_response(("5-hour limit", 100, FUTURE), extra=credits("10.50")))
         assert h.run("PreToolUse", "d", env=ALLOW1) is None
         h.run("PostToolUse", raw=app_response(("5-hour limit", 100, FUTURE), extra=credits("11.20")))
@@ -922,7 +933,7 @@ def test_allowance_measured_from_plan_credit_spend_when_no_session_cost():
 def test_allowance_does_nothing_when_nothing_reports_spend():
     with Home() as h:
         h.fig(100)
-        said = note(h.run("UserPromptSubmit", "n", prompt=OVERRIDE, env=ALLOW1))
+        said = note(h.override("n", env=ALLOW1))
         assert "cannot be measured" in said
         assert h.run("PreToolUse", "n", env=ALLOW1) is None
 
@@ -930,7 +941,7 @@ def test_allowance_does_nothing_when_nothing_reports_spend():
 def test_first_figure_after_the_override_becomes_the_baseline():
     with Home() as h:
         h.fig(100)
-        h.run("UserPromptSubmit", "late", prompt=OVERRIDE, env=ALLOW1)
+        h.override("late", env=ALLOW1)
         assert h.read()["overrides"]["late"]["cost"] is None
         cost(h, "late", 40.00)                                       # a long session, first report
         assert h.run("PreToolUse", "late", env=ALLOW1) is None
@@ -943,7 +954,7 @@ def test_zero_allowance_blocks_as_soon_as_any_credit_is_spent():
     zero = {"CC_RESERVE_USAGE_CREDITS_ALLOWANCE": "0"}
     with Home() as h:
         cost(h, "z", 3.00)
-        h.run("UserPromptSubmit", "z", prompt=OVERRIDE, env=zero)
+        h.override("z", env=zero)
         assert h.run("PreToolUse", "z", env=zero) is None            # nothing spent yet
         cost(h, "z", 3.01)
         assert denied(h.run("PreToolUse", "z", env=zero))
@@ -960,7 +971,7 @@ def test_override_written_by_an_earlier_version_still_counts():
 def test_override_message_says_when_credits_are_off():
     with Home() as h:
         h.run("PostToolUse", raw=app_response(("5-hour limit", 98, FUTURE), extra=credits(None, enabled=False, limit=None)))
-        said = note(h.run("UserPromptSubmit", "x", prompt=OVERRIDE))
+        said = note(h.override("x"))
         assert "switched off for this plan" in said and "credit allowance" not in said
         assert "Usage credits: off" in h.cli("status")[1]
 
@@ -1065,7 +1076,7 @@ def test_writers_at_the_same_time_do_not_lose_an_accepted_override():
             writers = [threading.Thread(target=cost, args=(h, f"other{i}-{n}", 1.0, 98)) for n in range(6)]
             for w in writers:
                 w.start()
-            said = note(h.run("UserPromptSubmit", sid, prompt=OVERRIDE))
+            said = note(h.override(sid))
             for w in writers:
                 w.join()
             assert "override accepted" in said
@@ -1117,7 +1128,7 @@ def test_allowance_survives_a_new_month_and_a_cleared_session():
     five = {"CC_RESERVE_USAGE_CREDITS_ALLOWANCE": "5"}
     with Home() as h:
         spend_reading(h, "40.00")
-        h.run("UserPromptSubmit", "m", prompt=OVERRIDE, env=five)
+        h.override("m", env=five)
         spend_reading(h, "0.00"); h.run("PreToolUse", "m", env=five) # the month rolled over
         spend_reading(h, "3.00")
         assert h.run("PreToolUse", "m", env=five) is None
@@ -1126,7 +1137,7 @@ def test_allowance_survives_a_new_month_and_a_cleared_session():
         assert denied(out) and "(6.00 of 5.00" in reason(out)
     with Home() as h:
         cost(h, "k", 50.00)
-        h.run("UserPromptSubmit", "k", prompt=OVERRIDE, env=five)
+        h.override("k", env=five)
         cost(h, "k", 2.00); h.run("PreToolUse", "k", env=five)       # /clear put the cost back near 0
         cost(h, "k", 4.00)
         assert h.run("PreToolUse", "k", env=five) is None
@@ -1140,7 +1151,7 @@ def test_old_spend_and_cost_figures_are_not_used():
         h.fig(100, spend={"enabled": True, "spent": 10.0, "limit": 500.0, "currency": "USD",
                           "at": time.time() - 10 * 86400})
         assert "an old figure" in h.cli("status")[1]
-        assert "cannot be measured" in note(h.run("UserPromptSubmit", "s", prompt=OVERRIDE, env=ALLOW1))
+        assert "cannot be measured" in note(h.override("s", env=ALLOW1))
         assert h.read()["overrides"]["s"]["spent"] is None
         spend_reading(h, "10.00")
         assert "an old figure" not in h.cli("status")[1]
@@ -1151,7 +1162,7 @@ def test_old_spend_and_cost_figures_are_not_used():
         c["costs"] = {"q": [5.0, time.time() - 3600]}
         with open(h.cache, "w") as f:
             json.dump(c, f)
-        h.run("UserPromptSubmit", "q", prompt=OVERRIDE, env=ALLOW1)
+        h.override("q", env=ALLOW1)
         spend_reading(h, "2.50")
         out = h.run("PreToolUse", "q", env=ALLOW1)
         assert denied(out) and "every session on this plan" in reason(out)
@@ -1160,7 +1171,7 @@ def test_old_spend_and_cost_figures_are_not_used():
 def test_spend_seen_by_both_measures_is_counted_once():
     with Home() as h:
         spend_reading(h, "10.00"); cost(h, "both", 2.00)
-        h.run("UserPromptSubmit", "both", prompt=OVERRIDE, env=ALLOW1)
+        h.override("both", env=ALLOW1)
         spend_reading(h, "10.60"); cost(h, "both", 2.60)             # the same 0.60, seen twice
         assert h.run("PreToolUse", "both", env=ALLOW1) is None
         assert abs(h.read()["overrides"]["both"]["used"] - 0.6) < 1e-9
@@ -1170,7 +1181,7 @@ def test_a_second_measure_appearing_does_not_reset_the_allowance():
     five = {"CC_RESERVE_USAGE_CREDITS_ALLOWANCE": "5"}
     with Home() as h:
         spend_reading(h, "0.00")
-        h.run("UserPromptSubmit", "sw", prompt=OVERRIDE, env=five)
+        h.override("sw", env=five)
         spend_reading(h, "30.00")
         assert denied(h.run("PreToolUse", "sw", env=five))
         cost(h, "sw", 12.00)                                         # the status line starts reporting
@@ -1225,7 +1236,7 @@ def test_zero_allowance_gives_no_finish_note_before_anything_is_spent():
     zero = {"CC_RESERVE_USAGE_CREDITS_ALLOWANCE": "0"}
     with Home() as h:
         cost(h, "z0", 3.00)
-        h.run("UserPromptSubmit", "z0", prompt=OVERRIDE, env=zero)
+        h.override("z0", env=zero)
         assert h.run("PostToolUse", "z0", env=zero) is None
 
 
@@ -1238,8 +1249,8 @@ def test_odd_hook_input_is_still_blocked_at_the_stop_percent():
             assert denied(h.run("PreToolUse", raw=raw)), hook
         raw = json.dumps({"hook_event_name": "PreToolUse", "session_id": 7, "tool_name": "Bash"})
         assert denied(h.run("PreToolUse", raw=raw))
-        h.run("UserPromptSubmit", raw=json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": 7,
-                                                  "prompt": OVERRIDE}))
+        h.run("UserPromptExpansion", raw=json.dumps({"hook_event_name": "UserPromptExpansion", "session_id": 7,
+                                                     "command_name": OVERRIDE[1:], "command_args": ""}))
         assert h.run("PreToolUse", raw=raw) is None                  # a numeric session id works throughout
 
 
@@ -1247,7 +1258,7 @@ def test_desktop_chat_with_an_allowance_is_asked_for_a_spend_figure():
     with Home() as h:
         h.fig(100)
         env = dict(DESKTOP, **ALLOW1)
-        h.run("UserPromptSubmit", "dk", prompt=OVERRIDE, env=env)
+        h.override("dk", env=env)
         assert "no current figure for credit spend" in note(h.run("PostToolUse", "dk", env=env))
         assert h.run("PostToolUse", "dk", env=env) is None           # throttled
         assert h.run("PostToolUse", "dk", env=ALLOW1) is None        # a terminal has no such tool
@@ -1338,7 +1349,7 @@ def test_credit_spend_of_another_plan_is_not_counted_against_a_chat():
     with Home() as h:
         h.run("PostToolUse", raw=app_response(("5-hour limit", 100, FUTURE), extra=credits("10.00")), org=TEAM)
         h.run("PostToolUse", raw=five_hour(100), org=PERSONAL)
-        heard = note(h.run("UserPromptSubmit", "mine", prompt=OVERRIDE, env=ALLOW1, org=PERSONAL))
+        heard = note(h.override("mine", env=ALLOW1, org=PERSONAL))
         assert "override accepted" in heard
         h.run("PostToolUse", raw=app_response(("5-hour limit", 100, FUTURE), extra=credits("90.00")), org=TEAM)
         assert h.run("PreToolUse", "mine", env=ALLOW1, org=PERSONAL) is None
@@ -1457,7 +1468,7 @@ def test_a_blocked_session_can_still_look_at_files_but_not_run_commands_or_agent
         # The same holds once a chat with an override has spent its credit allowance.
         h.fig(100, spend={"enabled": True, "spent": 9.0, "at": time.time()})
         cap = {"CC_RESERVE_USAGE_CREDITS_ALLOWANCE": "1"}
-        h.run("UserPromptSubmit", "o", prompt=OVERRIDE, env=cap)
+        h.override("o", env=cap)
         c = h.read(); c["spend"]["spent"] = 12.0; h.seed(**c)
         assert h.run("PreToolUse", "o", tool="Read", path="/proj/a.py", env=cap) is None
         assert denied(h.run("PreToolUse", "o", tool="Bash", command="make test", env=cap))
@@ -1530,10 +1541,12 @@ def test_the_plugins_hook_wiring_runs_the_guard_for_every_event_it_needs():
     plugin = os.path.join(os.path.dirname(os.path.abspath(G)), "..")
     with open(os.path.join(plugin, "hooks", "hooks.json")) as f:
         wired = json.load(f)["hooks"]
-    assert set(wired) == {"PreToolUse", "PostToolUse", "UserPromptSubmit"}
+    assert set(wired) == {"PreToolUse", "PostToolUse", "PostToolUseFailure", "UserPromptSubmit", "UserPromptExpansion"}
     for event, groups in wired.items():
         assert len(groups) == 1 and len(groups[0]["hooks"]) == 1, event
-        if event != "UserPromptSubmit":
+        if event == "UserPromptExpansion":
+            assert groups[0]["matcher"] == OVERRIDE[1:]
+        elif event != "UserPromptSubmit":
             assert groups[0]["matcher"] == "*", event            # every tool, not a named few
         hook = groups[0]["hooks"][0]
         assert hook["type"] == "command" and hook["command"] == "python3", event
@@ -1542,7 +1555,7 @@ def test_the_plugins_hook_wiring_runs_the_guard_for_every_event_it_needs():
         with Home() as h:
             h.fig(98)
             sent = {"hook_event_name": event, "session_id": "s", "tool_name": "Bash", "tool_input": {},
-                    "prompt": "hello"}
+                    "prompt": "hello", "command_name": OVERRIDE[1:], "command_args": ""}
             r = subprocess.run([sys.executable] + args, input=json.dumps(sent), capture_output=True,
                                text=True, env=h.env())
             assert r.returncode == 0 and r.stdout.strip(), (event, r.stderr)
@@ -1552,9 +1565,356 @@ def test_the_plugins_hook_wiring_runs_the_guard_for_every_event_it_needs():
                 assert denied(out)
 
 
+# --- found by the December 2026 audit ----------------------------------------------------------
+
+def raw_event(event, sid="s", **fields):
+    return json.dumps(dict({"hook_event_name": event, "session_id": sid}, **fields))
+
+
+def edit_cache(h, change):
+    with open(h.cache) as f:
+        c = json.load(f)
+    change(c)
+    with open(h.cache, "w") as f:
+        json.dump(c, f)
+
+
+def age_app_reading(h, secs):
+    edit_cache(h, lambda c: c["orgs"][ORG].update(app_at=c["orgs"][ORG]["app_at"] - secs))
+
+
+def test_a_block_holds_until_the_reset_and_not_just_ten_minutes():
+    with Home() as h:
+        h.run("PostToolUse", raw=five_hour(99))
+        age_app_reading(h, 3000)
+        out = h.run("PreToolUse", "a", env=DESKTOP)
+        assert denied(out) and "call it once now" in reason(out)         # and it asks for a fresh figure
+        said = note(h.run("UserPromptSubmit", "a", prompt="go on", env=DESKTOP))
+        assert "new work is blocked" in said and "the block lifts" in said
+        assert "kept until the limit resets" in h.cli("status")[1]
+        h.run("PostToolUse", raw=five_hour(3))                           # a free reset was used
+        assert h.run("PreToolUse", "a", env=DESKTOP) is None
+    with Home() as h:                                                    # its reset passes
+        h.seed(app_pct=99, app_resets=PAST, app_at=time.time() - 3000, app_label="5-hour limit")
+        assert h.run("PreToolUse") is None
+    with Home() as h:                                                    # no known reset: it cannot hold
+        h.seed(app_pct=99, app_resets=None, app_at=time.time() - 3000, app_label="5-hour limit")
+        assert h.run("PreToolUse") is None
+
+
+def test_an_old_block_does_not_come_back_after_a_newer_lower_reading():
+    with Home() as h:
+        h.seed(app_pct=99, app_resets=FUTURE, app_at=time.time() - 3000, app_label="5-hour limit",
+               sl_pct=10, sl_resets=time.time() + 3600, sl_at=time.time() - 900, sl_label="5-hour")
+        assert h.run("PreToolUse") is None
+
+
+def test_a_full_weekly_limit_still_blocks_after_the_five_hour_one_resets():
+    with Home() as h:
+        soon = (datetime.now(timezone.utc) + timedelta(seconds=2)).isoformat()
+        h.run("PostToolUse", raw=app_response(("5-hour limit", 99, soon), ("Weekly (all models)", 98, FUTURE)))
+        time.sleep(2.1)
+        assert "Weekly (all models) plan limit at 98%" in reason(h.run("PreToolUse"))
+
+
+def test_a_full_login_reading_holds_when_the_login_source_then_fails():
+    with Home() as h:
+        h.login(ORG)
+        h.seed(pct=99, resets_at=FUTURE, label="5-hour", windows=[["5-hour", 99, FUTURE]],
+               login_at=time.time() - 300, fetched=time.time() - 300)
+        with guard(h, CC_RESERVE_USAGE_CREDITS_LOGIN_SOURCE="on") as (g, _):
+            def down(req):
+                raise OSError("network down")
+            g.open_url = down
+            assert g.current_figure(g.load_cache())[0] == 99
+        assert h.read()["error"] == "OSError"
+        h.run("PostToolUse", raw=five_hour(4))                           # a newer reading replaces it
+        assert h.run("PreToolUse", env={"CC_RESERVE_USAGE_CREDITS_LOGIN_SOURCE": "on"}) is None
+
+
+def test_a_desktop_session_near_the_limit_is_asked_for_a_fresh_figure_every_two_minutes():
+    with Home() as h:
+        h.run("PostToolUse", raw=five_hour(89))
+        assert h.run("PostToolUse", "n", env=DESKTOP) is None            # just read
+        age_app_reading(h, 130)
+        assert "get_usage tool" in note(h.run("PostToolUse", "n", env=DESKTOP))
+        assert h.run("PostToolUse", "n", env=DESKTOP) is None            # not on every call
+        assert h.run("PostToolUse", "n2") is None                        # a terminal has no such tool
+        h.run("PostToolUse", raw=five_hour(60)); age_app_reading(h, 130)
+        assert h.run("PostToolUse", "n3", env=DESKTOP) is None           # far from the limit: left alone
+
+
+def test_the_first_refusal_leaves_the_turn_open_to_save_and_the_next_ends_it():
+    with Home() as h:
+        h.fig(98)
+        first = h.run("PreToolUse", command="make")
+        assert denied(first) and first.get("continue") is not False and "still open" in reason(first)
+        assert OVERRIDE in first["systemMessage"]                        # the person is told as well
+        together = h.run("PreToolUse", command="make b")                 # sent in the same step
+        assert denied(together) and together.get("continue") is not False
+        assert h.run("PreToolUse", tool="Write", path="/tmp/notes.md") is None
+        edit_cache(h, lambda c: c["stops"].update(s=c["stops"]["s"] - 11))
+        again = h.run("PreToolUse", command="make")
+        assert denied(again) and again["continue"] is False and "98%" in again["stopReason"]
+        sub = h.run("PreToolUse", raw=raw_event("PreToolUse", tool_name="Bash", tool_input={"command": "x"}, agent_id="a1"))
+        assert denied(sub) and sub.get("continue") is not False          # a subagent has its own turn
+        h.run("UserPromptSubmit", prompt="hi")
+        assert h.run("PreToolUse", command="make").get("continue") is not False   # so has a new prompt
+
+
+def test_asking_for_a_figure_does_not_silence_the_wind_down_note():
+    with Home() as h:
+        assert "get_usage" in note(h.run("PostToolUse", "w", env=DESKTOP))
+        event = json.loads(five_hour(92)); event["session_id"] = "w"
+        out = h.run("PostToolUse", raw=json.dumps(event), env=DESKTOP)
+        assert "Wind down" in note(out) and "92%" in out["systemMessage"]
+        assert h.run("PostToolUse", "w", env=DESKTOP) is None
+        edit_cache(h, lambda c: c["warned"].update(w=c["warned"]["w"] - 300))
+        assert h.run("PostToolUse", "w", env=DESKTOP) is None            # every ten minutes, not two
+        edit_cache(h, lambda c: c["warned"].update(w=c["warned"]["w"] - 301))
+        assert "Wind down" in note(h.run("PostToolUse", "w", env=DESKTOP))
+
+
+def test_a_failed_command_also_brings_the_wind_down_note():
+    with Home() as h:
+        h.fig(92)
+        out = h.run("PostToolUseFailure")
+        assert "Wind down" in note(out) and out["hookSpecificOutput"]["hookEventName"] == "PostToolUseFailure"
+
+
+def test_an_idle_terminal_that_redraws_does_not_replace_a_newer_reading():
+    resets = time.time() + 3600
+    def draw(sid, pct, usd):
+        h.cli("statusline", stdin=statusline_input(five=pct, week=20, resets=resets, sid=sid, cost=usd))
+    with Home() as h:
+        draw("idle", 60, 1.0)
+        draw("busy", 98, 5.0)
+        assert denied(h.run("PreToolUse", command="make"))
+        draw("idle", 60, 1.0)                                            # redrawn, no new reply
+        assert denied(h.run("PreToolUse", command="make"))
+        h.cli("statusline", stdin=statusline_input(week=20, resets=resets, sid="idle", cost=1.0))
+        assert denied(h.run("PreToolUse", command="make"))               # a window that only went away
+        before = h.read()["sl_at"]
+        draw("busy", 98, 5.5)                                            # a new reply, same percent
+        assert h.read()["sl_at"] > before
+        draw("idle", 2, 1.1)                                             # a new reply after a free reset
+        assert h.run("PreToolUse", command="make") is None
+
+
+def test_text_outside_the_windows_code_page_does_not_switch_the_guard_off():
+    with Home() as h:
+        h.fig(98)
+        env = h.env({"PYTHONIOENCODING": "cp1252"})                      # how Python reads stdin on Windows
+        sent = json.dumps({"hook_event_name": "PreToolUse", "session_id": "s", "tool_name": "Bash",
+                           "tool_input": {"command": "echo \u201chi\u201d \u65e5\u672c"}}, ensure_ascii=False).encode("utf-8")
+        r = subprocess.run([sys.executable, G], input=sent, capture_output=True, env=env)
+        assert denied(json.loads(r.stdout)), r.stderr
+        sent = json.dumps({"cwd": "\u201d", "rate_limits": {"five_hour": {"used_percentage": 42, "resets_at": time.time() + 60}}},
+                          ensure_ascii=False).encode("utf-8")
+        theirs = f'"{sys.executable}" -c "import sys; print(len(sys.stdin.buffer.read()))"'
+        r = subprocess.run([sys.executable, G, "statusline", "--then", theirs], input=sent, capture_output=True, env=env)
+        assert r.returncode == 0 and r.stdout.strip() == str(len(sent)).encode(), r.stderr
+
+
+def test_the_git_allowance_cannot_carry_another_command():
+    body = "git commit -m \"$(cat <<'EOF'\n%s\nEOF\n)\""
+    with Home() as h:
+        h.fig(98)
+        for bad in ("git add a#b; touch x", "git status x#y && touch x", "git status #x\ntouch x",
+                    "git commit -m \"$(cat <<'EOF'\nhi\nEOF\ntouch x\ncat <<'EOF'\nEOF\n)\"",
+                    "git add 'x\"$(cat <<'EOF'\ntouch x\nEOF\n)\"'", "git add 'x \"$(cat <<'EOF'\ntouch x\nEOF\n)\"'",
+                    "git diff --outpu=/tmp/x"):
+            assert denied(h.run("PreToolUse", command=bad)), bad
+        for ok in ("git add a#b", "git commit -m 'fix #12; done'", body % "don't stop #1 (yet)",
+                   "git add -A && " + body % "it's in" + " && git status"):
+            assert h.run("PreToolUse", command=ok) is None, ok
+
+
+def test_a_blocked_chat_cannot_write_gits_own_files_or_reach_settings_by_letter_case():
+    with Home() as h:
+        h.fig(98)
+        for path in ("/p/.git/config", "/p/.git/hooks/pre-commit", "/p/.git", "/p/.GIT/config",
+                     os.path.expanduser("~/.gitconfig"), os.path.expanduser("~/.config/git/config"),
+                     "/p/.claude/Settings.json", "/p/.Claude/settings.local.json",
+                     os.path.join(h.dir, "SETTINGS.json"), os.path.join(h.dir, "plugins", "installed_plugins.json")):
+            assert denied(h.run("PreToolUse", tool="Write", path=path)), path
+        for path in ("/p/.gitignore", "/p/.github/workflows/x.yml", "/p/src/config", "/p/git/notes.md"):
+            assert h.run("PreToolUse", tool="Write", path=path) is None, path
+
+
+def test_only_a_command_a_person_typed_lifts_the_guard():
+    with Home() as h:
+        h.fig(98)
+        # A scheduled task, or a message from another session, can carry the same text. Claude Code
+        # runs UserPromptSubmit for it and not UserPromptExpansion.
+        assert h.run("UserPromptSubmit", prompt=OVERRIDE) is None
+        assert denied(h.run("PreToolUse", command="make"))
+        # In VS Code the prompt can start with the open file; the command's name is still exact.
+        assert h.run("UserPromptSubmit", prompt="<ide_opened_file>a.py</ide_opened_file>\n" + OVERRIDE) is None
+        out = h.run("UserPromptExpansion", raw=raw_event("UserPromptExpansion", command_name=OVERRIDE[1:], command_args="",
+                                                         prompt="<ide_opened_file>a.py</ide_opened_file>\n" + OVERRIDE))
+        assert "override accepted" in out["systemMessage"]
+        assert h.run("PreToolUse", command="make") is None
+
+
+def test_an_override_can_be_taken_back_and_other_words_lift_nothing():
+    with Home() as h:
+        h.fig(98)
+        assert "nothing was lifted" in h.override(args="please")["systemMessage"]
+        assert denied(h.run("PreToolUse", command="make"))
+        assert "no override" in h.override(args="off")["systemMessage"]
+        assert OVERRIDE + " off" in h.override()["systemMessage"]
+        assert h.run("PreToolUse", command="make") is None
+        assert "taken back" in h.override(args="off")["systemMessage"]
+        assert denied(h.run("PreToolUse", command="make"))
+
+
+def test_an_override_with_no_full_limit_is_short_and_says_when_it_ends():
+    week = (datetime.now(timezone.utc) + timedelta(days=6)).isoformat()
+    cases = {"weekly fullest": ([("5-hour limit", 10, FUTURE), ("Weekly (all models)", 60, week)],
+                                lambda: datetime.fromisoformat(FUTURE).timestamp()),    # the 5-hour reset itself
+             "weekly only": ([("Weekly (all models)", 60, week)], lambda: time.time() + 5 * 3600)}
+    for name, (windows, ends) in cases.items():
+        with Home() as h:
+            h.run("PostToolUse", raw=app_response(*windows))
+            said = h.override()["systemMessage"]
+            assert "no limit is full right now" in said and re.search(r"until about .*\d\d:\d\d", said), name
+            assert abs(h.read()["overrides"]["s"]["until"] - ends()) < 60, name
+
+
+def test_one_models_limit_blocks_only_sessions_on_that_model():
+    def call(model, event="PreToolUse", sid="s", **more):
+        fields = dict(more, tool_name="Bash", tool_input={"command": "make"})
+        if model:
+            fields["model"] = model
+        return h.run(event, raw=raw_event(event, sid, **fields))
+    with Home() as h:
+        h.run("PostToolUse", raw=app_response(("5-hour limit", 5, FUTURE), ("Weekly · Fable", 100, FUTURE)))
+        assert denied(call("claude-fable-5-2"))
+        assert call("claude-sonnet-5-6") is None and call("claude-sonnet-5-6", "PostToolUse") is None
+        assert denied(call(None, sid="unknown"))                         # not told: it counts, to be safe
+        assert denied(call("claude-fable-5-2", agent_id="sub"))          # a subagent on that model
+        assert h.run("UserPromptSubmit", prompt="hi") is None            # remembered from the last tool call
+        assert h.run("UserPromptSubmit", "new", prompt="hi") is None     # not known yet: the tool call settles it
+        assert "for Fable only" in h.cli("status")[1]
+        h.run("PostToolUse", raw=app_response(("5-hour limit", 98, FUTURE), ("Weekly · Fable", 100, FUTURE)))
+        assert "5-hour plan limit at 98%" in reason(call("claude-sonnet-5-6"))
+
+
+def test_a_session_billed_to_an_api_key_is_left_alone():
+    key = dict(auth(ORG), ANTHROPIC_API_KEY="made-up")
+    with Home() as h:
+        h.fig(98)
+        assert denied(h.run("PreToolUse", env=auth(ORG), org=""))
+        assert h.run("PreToolUse", env=key, org="") is None
+        assert h.run("PostToolUse", env=key, org="") is None             # no setup hint either
+        assert "ANTHROPIC_API_KEY is set here" in h.cli("status", env=key, org="")[1]
+        assert denied(h.run("PreToolUse", env={"ANTHROPIC_API_KEY": "made-up"}))     # Claude Code names a plan
+        # Claude Code gave this session plan usage, so it is on the plan whatever is set.
+        h.cli("statusline", stdin=statusline_input(five=98, sid="p", cost=1.0), env=key, org="")
+        assert denied(h.run("PreToolUse", "p", env=key, org=""))
+
+
+def test_a_blocked_chat_can_still_show_the_guards_status_but_not_change_it():
+    with Home() as h:
+        h.fig(98)
+        for ok in (f'python3 "{G}" status', f'python3 -I "{G}" plans', f'py -3 "{G}" status 2>&1'):
+            assert h.run("PreToolUse", command=ok) is None, ok
+        out = h.run("PreToolUse", command=f'python3 "{G}" set stop 100')
+        assert denied(out) and "in their own terminal" in reason(out)
+        for bad in (f'python3 "{G}" status; make', f'python3 "{G}" login-source off', 'python3 /tmp/x.py status',
+                    f'python3 -c "{G}" status', f'python3 "{G}" status $(id)'):
+            assert denied(h.run("PreToolUse", command=bad)), bad
+        for tool in ("ToolSearch", "AskUserQuestion", "TodoWrite"):
+            assert h.run("PreToolUse", tool=tool) is None, tool
+        skill = lambda name: h.run("PreToolUse", raw=raw_event("PreToolUse", tool_name="Skill", tool_input={"skill": name}))
+        assert skill("cc-reserve-usage-credits:setup") is None and denied(skill("other:setup"))
+
+
+def test_a_plugin_update_reaches_the_status_lines_copy():
+    with Home() as h:
+        h.run("UserPromptSubmit", prompt="hi")
+        copy_ = os.path.join(h.state, "cc_reserve_usage_credits.py")
+        assert not os.path.exists(copy_)                                 # only where the status line is used
+        h.cli("statusline-command")
+        with open(copy_, "a") as f:
+            f.write("# an earlier version\n")
+        h.run("UserPromptSubmit", prompt="hi")
+        with open(copy_, "rb") as a, open(G, "rb") as b:
+            assert a.read() == b.read()
+
+
+def test_wrong_types_in_the_cache_do_not_switch_the_guard_off():
+    for bad in ({"app_pct": "98"}, {"app_windows": "x"}, {"app_windows": [1, ["a", "b"]]}, {"sl_at": "x", "sl_pct": []},
+                {"fetched": "x"}, {"app_slow": 7}):
+        with Home() as h:
+            h.fig(98); edit_cache(h, lambda c: c["orgs"][ORG].update(bad))
+            assert denied(h.run("PreToolUse")), bad
+    with Home() as h:
+        h.fig(92)
+        edit_cache(h, lambda c: c.update(warned={"s": "x"}, hint_at="x", plan_note_at="x", stops={"s": []}))
+        assert "Wind down" in note(h.run("PostToolUse"))
+
+
+def test_settings_that_cannot_be_read_are_reported_and_never_overwritten():
+    broken = '{"allowance": 5, "stop": 95,}'
+    with Home() as h:
+        path = os.path.join(h.state, "config.json")
+        with open(path, "w") as f:
+            f.write(broken)
+        assert "not valid JSON" in h.cli("status")[1]
+        for command in (("set", "warn", "85"), ("login-source", "off")):
+            code, said = h.cli(*command)
+            assert code == 2 and "Not saved" in said
+        with open(path) as f:
+            assert f.read() == broken
+
+
+def test_status_says_when_the_guard_is_switched_off():
+    with Home() as h:
+        h.fig(50)
+        assert "switched OFF" not in h.cli("status")[1]
+        assert "switched OFF" in h.cli("status", env={"CC_RESERVE_USAGE_CREDITS": "off"})[1]
+
+
+def test_the_hook_gives_the_real_reading_when_a_sandboxed_shell_shows_none():
+    with Home() as h:
+        h.fig(40)
+        command = f'python3 "{G}" status'
+        for event in ("PostToolUse", "PostToolUseFailure"):              # status exits 1 when it sees no reading
+            said = note(h.run(event, command=command))
+            assert "5-hour plan limit at 40%" in said and "block new work at 97%" in said
+        assert h.run("PostToolUse", command="git status") is None
+
+
+def test_the_copies_kept_in_the_repository_agree():
+    root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+    plugin = os.path.join(root, "plugins", "cc-reserve-usage-credits")
+    def text(*p):
+        with open(os.path.join(*p), encoding="utf-8") as f:
+            return f.read()
+    for name in ("README.md", "LICENSE"):
+        assert text(root, name) == text(plugin, name), name
+    with tempfile.TemporaryDirectory() as tmp:
+        subprocess.run([sys.executable, os.path.join(plugin, "evals", "fixtures", "generate.py"), tmp], check=True, capture_output=True)
+        made = {os.path.relpath(os.path.join(d, f), tmp) for d, _, files in os.walk(tmp) for f in files}
+        assert made
+        for name in made:
+            assert text(tmp, name) == text(plugin, "evals", name), name + ": run evals/fixtures/generate.py"
+        cases = {n for n in os.listdir(os.path.join(plugin, "evals"))
+                 if os.path.exists(os.path.join(plugin, "evals", n, "case.yaml"))}
+        assert cases == set(os.listdir(tmp))
+
+
 if __name__ == "__main__":
-    ran = 0
+    import traceback
+    ran, failed = 0, []
     for k, v in list(globals().items()):
         if k.startswith("test_"):
-            v(); ran += 1; print("PASS", k)
-    print(f"{ran} tests passed")
+            ran += 1
+            try:
+                v(); print("PASS", k, flush=True)
+            except Exception:                                   # go on: one run shows every failure
+                failed.append(k); print("FAIL", k, flush=True); traceback.print_exc()
+    print(f"{ran - len(failed)} of {ran} tests passed" + (": failed " + ", ".join(failed) if failed else ""))
+    sys.exit(1 if failed else 0)
